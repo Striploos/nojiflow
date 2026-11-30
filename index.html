@@ -61,11 +61,16 @@
     /* Retournement de carte 3D adaptatif (sans hauteur fixe grâce à CSS Grid) */
     .perspective-1200 {
       perspective: 1200px;
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
     }
     .flip-card-inner {
       display: grid;
-      grid-template-columns: 1fr;
-      grid-template-rows: 1fr;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: minmax(0, 1fr);
+      width: 100%;
+      min-width: 0;
       transform-style: preserve-3d;
       transition: transform 0.52s cubic-bezier(0.22, 1, 0.36, 1);
     }
@@ -73,6 +78,11 @@
       transform: rotateY(180deg);
     }
     .flip-card-face {
+      min-width: 0;
+      max-width: 100%;
+      box-sizing: border-box;
+      overflow-wrap: anywhere;
+      word-break: break-word;
       grid-column: 1 / 1;
       grid-row: 1 / 1;
       backface-visibility: hidden;
@@ -80,6 +90,14 @@
     }
     .flip-card-back {
       transform: rotateY(180deg);
+    }
+    .flip-card-face code {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .flip-card-face img {
+      max-width: 100%;
+      height: auto;
     }
 
     /* Animations douces d'apparition */
@@ -4140,7 +4158,7 @@ Merci;Thank you
         <div class="animate-fade-slide">
           ${topBarHtml}
 
-          <div class="max-w-2xl mx-auto perspective-1200">
+          <div class="w-full max-w-2xl mx-auto perspective-1200">
             <div
               id="study-flip-inner"
               class="flip-card-inner cursor-pointer select-text ${session.isFlipped ? 'is-flipped' : ''}"
@@ -4160,7 +4178,7 @@ Merci;Thank you
                 </div>
 
                 <div class="text-center text-xs text-light-muted/80 dark:text-dark-muted/80">
-                  Cliquez sur la carte ou appuyez sur <kbd class="px-1.5 py-0.5 rounded bg-light-subtle dark:bg-dark-subtle font-mono text-[11px]">Espace</kbd>
+                  <span class="sm:hidden">Touchez la carte pour la retourner</span><span class="hidden sm:inline">Cliquez sur la carte ou appuyez sur <kbd class="px-1.5 py-0.5 rounded bg-light-subtle dark:bg-dark-subtle font-mono text-[11px]">Espace</kbd></span>
                 </div>
               </div>
 

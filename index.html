@@ -336,6 +336,7 @@
       collection,
       writeBatch,
     } from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js';
+    import { getFunctions, httpsCallable } from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-functions.js';
 
     /* =====================================================================
        1. CONSTANTES, CONFIGURATION FIREBASE ET ÉTAT GLOBAL
@@ -568,9 +569,484 @@
        3. MODÈLE DE DONNÉES, PAQUET DÉMO & STATISTIQUES QUOTIDIENNES
     ===================================================================== */
 
+
+      /* ===================================================================
+         MÉDIAS (IndexedDB + cache), ALÉATOIRE, ÉDITEUR DE DESSIN
+      =================================================================== */
+      const mediaCache = new Map();
+      let mediaDb = null;
+      function openMediaDb() {
+        return new Promise((res) => {
+          try {
+            const r = indexedDB.open('nojiflow_media', 1);
+            r.onupgradeneeded = () => r.result.createObjectStore('m');
+            r.onsuccess = () => { mediaDb = r.result; res(); };
+            r.onerror = () => res();
+          } catch (e) { res(); }
+        });
+      }
+      function idbGet(id) {
+        return new Promise((res) => {
+          if (!mediaDb) return res(null);
+          try { const q = mediaDb.transaction('m').objectStore('m').get(id); q.onsuccess = () => res(q.result || null); q.onerror = () => res(null); } catch (e) { res(null); }
+        });
+      }
+      function idbPut(id, v) { try { mediaDb && mediaDb.transaction('m', 'readwrite').objectStore('m').put(v, id); } catch (e) {} }
+      const mediaDocRef = (id) => doc(cloud.db, 'artifacts', appId, 'users', cloud.user.uid, 'media', id);
+      async function cloudPutMedia(id, val) {
+        if (!cloud.db || !cloud.user) return;
+        try {
+          let sj = val.strokes ? JSON.stringify(val.strokes) : null;
+          if (sj && sj.length + val.url.length > 900000) sj = null;
+          await setDoc(mediaDocRef(id), { kind: val.kind, url: val.url, strokesJson: sj, bg: val.bg || null, updatedAt: Date.now() });
+        } catch (e) {
+          console.error('Média cloud :', e);
+          if (!cloud.mediaWarned) { cloud.mediaWarned = true; showToast('Média non synchronisé : vérifiez les règles Firestore (sous-collection media).', 'error'); }
+        }
+      }
+      function putMedia(id, val) { mediaCache.set(id, val); idbPut(id, val); cloudPutMedia(id, val); }
+      function delMedia(id) {
+        mediaCache.delete(id);
+        try { mediaDb && mediaDb.transaction('m', 'readwrite').objectStore('m').delete(id); } catch (e) {}
+        if (cloud.db && cloud.user) deleteDoc(mediaDocRef(id)).catch(() => {});
+      }
+      async function uploadDeckMedia(decks) {
+        for (const d of decks) for (const c of d.cards || []) for (const s of ['front', 'back']) for (const id of cardMedia(c, s)) {
+          const v = mediaCache.get(id) || (await idbGet(id)); if (v) await cloudPutMedia(id, v);
+        }
+      }
+      const mediaTried = new Set();
+      async function loadMissingMedia() {
+        const ids = new Set();
+        appState.data.decks.forEach((d) => d.cards.forEach((c) => ['front', 'back'].forEach((s) => cardMedia(c, s).forEach((id) => { if (!mediaCache.has(id) && !mediaTried.has(id)) ids.add(id); }))));
+        if (!ids.size) return;
+        ids.forEach((id) => mediaTried.add(id));
+        let got = false;
+        await Promise.all([...ids].map(async (id) => {
+          try {
+            let v = await idbGet(id);
+            if (!v && cloud.db && cloud.user) {
+              const s = await getDoc(mediaDocRef(id));
+              if (s.exists()) { const d = s.data(); v = { kind: d.kind, url: d.url, bg: d.bg || undefined, strokes: d.strokesJson ? JSON.parse(d.strokesJson) : undefined }; idbPut(id, v); }
+            }
+            if (v) { mediaCache.set(id, v); got = true; }
+          } catch (e) { console.warn('Média introuvable', id, e); }
+        }));
+        if (got && !document.getElementById('draw-overlay') && document.getElementById('modal-backdrop').classList.contains('hidden')) renderApp();
+      }
+      function cardMedia(card, side) { return (card.media && card.media[side]) || []; }
+      function delCardMedia(card) { ['front', 'back'].forEach((s) => cardMedia(card, s).forEach(delMedia)); }
+      function mediaHTML(ids, cls) {
+        const h = ids.map((id) => mediaCache.get(id)).filter(Boolean)
+          .map((m) => `<img src="${m.url}" alt="" draggable="false" class="${cls} max-w-full object-contain rounded-xl bg-white border border-light-border dark:border-dark-border" />`).join('');
+        return h ? `<div class="mt-3 flex flex-wrap justify-center gap-3">${h}</div>` : '';
+      }
+      function compressImage(file, max = 1280) {
+        return new Promise((res, rej) => {
+          const img = new Image();
+          const u = URL.createObjectURL(file);
+          img.onload = () => {
+            const s = Math.min(1, max / Math.max(img.width, img.height));
+            const c = document.createElement('canvas');
+            c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
+            const x = c.getContext('2d');
+            x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height);
+            x.drawImage(img, 0, 0, c.width, c.height);
+            URL.revokeObjectURL(u);
+            let q = 0.85, u = c.toDataURL('image/jpeg', q); while (u.length > 700000 && q > 0.4) { q -= 0.15; u = c.toDataURL('image/jpeg', q); } res(u);
+          };
+          img.onerror = rej;
+          img.src = u;
+        });
+      }
+      function shuffleArray(arr) {
+        const a = [...arr];
+        for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+        return a;
+      }
+      function pickRandom(arr, avoidId) {
+        const pool = arr.length > 1 ? arr.filter((c) => c.id !== avoidId) : arr;
+        return pool[Math.floor(Math.random() * pool.length)];
+      }
+
+      /* ---- Éditeur de dessin (vectoriel, style Notes d'Apple) ---- */
+      function openDrawingEditor(existing, onDone) {
+        const W = 1200, H = 800;
+        const S = {
+          tool: 'pen', color: '#1c1b18', size: 5, alpha: 1, bg: (existing && existing.bg) || 'blank',
+          strokes: existing ? JSON.parse(JSON.stringify(existing.strokes || [])) : [],
+          undo: [], redo: [], sel: [], cur: null, lasso: null, drag: null, ruler: false, penOnly: false, snap: null, hold: null, pushed: false,
+        };
+        const colors = ['#1c1b18', '#ef4444', '#f97316', '#eab308', '#22c55e', '#06b6d4', '#3b82f6', '#8b5cf6', '#ec4899', '#ffffff'];
+        const tools = [['pen', 'Stylo'], ['marker', 'Surligneur'], ['pencil', 'Crayon'], ['eraser', 'Gomme'], ['objeraser', 'Gomme objet'], ['lasso', 'Lasso']];
+        const defAlpha = { pen: 1, marker: 0.4, pencil: 0.75 };
+        const bcls = 'px-2.5 py-1.5 rounded-xl text-xs font-medium border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle';
+        const ov = document.createElement('div');
+        ov.id = 'draw-overlay';
+        ov.className = 'fixed inset-0 z-[60] bg-light-bg dark:bg-dark-bg text-light-text dark:text-dark-text flex flex-col';
+        ov.innerHTML = `
+          <div class="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-light-border dark:border-dark-border bg-light-card dark:bg-dark-card">
+            <button type="button" id="dw-cancel" class="${bcls}">Annuler</button>
+            <div class="flex flex-wrap gap-1">${tools.map(([k, l]) => `<button type="button" data-tool="${k}" class="dw-t ${bcls}">${l}</button>`).join('')}</div>
+            <button type="button" id="dw-undo" class="${bcls}" title="Annuler (Ctrl+Z)">↩</button>
+            <button type="button" id="dw-redo" class="${bcls}" title="Rétablir (Ctrl+Maj+Z)">↪</button>
+            <label class="text-xs inline-flex items-center gap-1"><input type="checkbox" id="dw-ruler"> Règle</label>
+            <label class="text-xs inline-flex items-center gap-1" title="Ignore les doigts (anti-paume)"><input type="checkbox" id="dw-penonly"> Stylet seul</label>
+            <button type="button" id="dw-dup" class="${bcls} hidden">Dupliquer</button>
+            <button type="button" id="dw-del" class="${bcls} hidden text-rose-600">Supprimer</button>
+            <button type="button" id="dw-clear" class="${bcls}">Tout effacer</button>
+            <button type="button" id="dw-done" class="ml-auto px-4 py-1.5 rounded-xl text-sm font-semibold text-white bg-light-accent dark:bg-dark-accent">Terminer</button>
+          </div>
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-2 px-3 py-2 border-b border-light-border dark:border-dark-border bg-light-card dark:bg-dark-card text-xs">
+            <div class="flex items-center gap-1.5">${colors.map((c) => `<button type="button" data-color="${c}" class="dw-c w-6 h-6 rounded-full border border-neutral-400" style="background:${c}"></button>`).join('')}<input type="color" id="dw-color" value="#1c1b18" class="w-7 h-7 p-0 border-0 bg-transparent cursor-pointer" title="Palette complète" /></div>
+            <label class="inline-flex items-center gap-1.5">Épaisseur <input type="range" id="dw-size" min="1" max="40" value="5" /></label>
+            <label class="inline-flex items-center gap-1.5">Opacité <input type="range" id="dw-alpha" min="10" max="100" value="100" /></label>
+            <label class="inline-flex items-center gap-1.5">Papier <select id="dw-bg" class="px-2 py-1 rounded-lg bg-light-bg dark:bg-dark-bg border border-light-border dark:border-dark-border"><option value="blank">Blanc</option><option value="grid">Quadrillé</option><option value="lines">Ligné</option><option value="dots">Points</option></select></label>
+            <span class="text-light-muted dark:text-dark-muted hidden md:inline">Astuce : maintenez la pression en fin de trait pour obtenir une forme parfaite.</span>
+          </div>
+          <div class="flex-1 min-h-0 flex items-center justify-center p-3">
+            <canvas id="dw-cv" width="${W}" height="${H}" class="bg-white rounded-xl shadow-card" style="touch-action:none;aspect-ratio:3/2;width:min(100%,calc((100vh - 170px)*1.5))"></canvas>
+          </div>`;
+        document.body.appendChild(ov);
+        const $ = (id) => ov.querySelector('#' + id);
+        const cv = $('dw-cv'), lay = document.createElement('canvas');
+        lay.width = W; lay.height = H;
+        $('dw-bg').value = S.bg;
+
+        const snapshot = () => JSON.stringify(S.strokes);
+        const pushUndo = (snap) => { S.undo.push(snap); if (S.undo.length > 60) S.undo.shift(); S.redo = []; };
+
+        function paper(x) {
+          x.fillStyle = '#fff'; x.fillRect(0, 0, W, H);
+          x.strokeStyle = '#dbe0e6'; x.fillStyle = '#c3cad3'; x.lineWidth = 1;
+          if (S.bg === 'grid') { for (let i = 40; i < W; i += 40) { x.beginPath(); x.moveTo(i, 0); x.lineTo(i, H); x.stroke(); } }
+          if (S.bg === 'grid' || S.bg === 'lines') { for (let j = 40; j < H; j += 40) { x.beginPath(); x.moveTo(0, j); x.lineTo(W, j); x.stroke(); } }
+          if (S.bg === 'dots') { for (let i = 40; i < W; i += 40) for (let j = 40; j < H; j += 40) { x.beginPath(); x.arc(i, j, 2, 0, 7); x.fill(); } }
+        }
+        function drawStroke(x, s) {
+          const p = s.pts; if (!p.length) return;
+          x.save(); x.lineCap = x.lineJoin = s.tool === 'marker' ? 'butt' : 'round';
+          if (s.tool === 'eraser') { x.globalCompositeOperation = 'destination-out'; x.strokeStyle = x.fillStyle = '#000'; x.globalAlpha = 1; }
+          else { x.strokeStyle = x.fillStyle = s.color; x.globalAlpha = s.alpha; }
+          if (s.tool === 'pencil') { x.shadowColor = s.color; x.shadowBlur = Math.max(1, s.size * 0.5); }
+          if (p.length === 1) { x.beginPath(); x.arc(p[0][0], p[0][1], Math.max(0.5, s.size / 2), 0, 7); x.fill(); x.restore(); return; }
+          if (s.tool === 'pen' && s.alpha >= 1) {
+            let m0 = p[0];
+            for (let i = 1; i < p.length; i++) {
+              const m = i === p.length - 1 ? p[i] : [(p[i][0] + p[i + 1][0]) / 2, (p[i][1] + p[i + 1][1]) / 2];
+              x.lineWidth = Math.max(0.6, s.size * (0.4 + 1.2 * (p[i][2] == null ? 0.5 : p[i][2])));
+              x.beginPath(); x.moveTo(m0[0], m0[1]); x.quadraticCurveTo(p[i][0], p[i][1], m[0], m[1]); x.stroke(); m0 = m;
+            }
+          } else {
+            x.lineWidth = s.size; x.beginPath(); x.moveTo(p[0][0], p[0][1]);
+            for (let i = 1; i < p.length - 1; i++) x.quadraticCurveTo(p[i][0], p[i][1], (p[i][0] + p[i + 1][0]) / 2, (p[i][1] + p[i + 1][1]) / 2);
+            x.lineTo(p[p.length - 1][0], p[p.length - 1][1]); x.stroke();
+          }
+          x.restore();
+        }
+        function selBox() {
+          let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+          S.sel.forEach((i) => { const s = S.strokes[i]; if (!s) return; s.pts.forEach((q) => { x0 = Math.min(x0, q[0] - s.size / 2); y0 = Math.min(y0, q[1] - s.size / 2); x1 = Math.max(x1, q[0] + s.size / 2); y1 = Math.max(y1, q[1] + s.size / 2); }); });
+          return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+        }
+        function composite(withOverlay) {
+          const out = document.createElement('canvas'); out.width = W; out.height = H;
+          const x = out.getContext('2d'); paper(x); x.drawImage(lay, 0, 0);
+          if (withOverlay) {
+            x.save(); x.strokeStyle = '#3b82f6'; x.fillStyle = '#3b82f6'; x.lineWidth = 2; x.setLineDash([8, 6]);
+            if (S.lasso && S.lasso.length > 1) { x.beginPath(); S.lasso.forEach((q, i) => (i ? x.lineTo(q[0], q[1]) : x.moveTo(q[0], q[1]))); x.stroke(); }
+            if (S.sel.length) {
+              const b = selBox(); x.strokeRect(b.x, b.y, b.w, b.h); x.setLineDash([]);
+              x.beginPath(); x.arc(b.x + b.w, b.y + b.h, 10, 0, 7); x.fill();
+              x.beginPath(); x.moveTo(b.x + b.w / 2, b.y); x.lineTo(b.x + b.w / 2, b.y - 28); x.stroke();
+              x.beginPath(); x.arc(b.x + b.w / 2, b.y - 28, 10, 0, 7); x.fill();
+            }
+            x.restore();
+          }
+          return out;
+        }
+        function render() {
+          const lx = lay.getContext('2d'); lx.clearRect(0, 0, W, H);
+          S.strokes.forEach((s) => drawStroke(lx, s)); if (S.cur) drawStroke(lx, S.cur);
+          const c = cv.getContext('2d'); c.clearRect(0, 0, W, H); c.drawImage(composite(true), 0, 0);
+          $('dw-dup').classList.toggle('hidden', !S.sel.length); $('dw-del').classList.toggle('hidden', !S.sel.length);
+        }
+        function paintUi() {
+          ov.querySelectorAll('.dw-t').forEach((b) => b.classList.toggle('bg-light-subtle', b.dataset.tool === S.tool));
+          ov.querySelectorAll('.dw-t').forEach((b) => b.classList.toggle('ring-2', b.dataset.tool === S.tool));
+          ov.querySelectorAll('.dw-c').forEach((b) => b.classList.toggle('ring-2', b.dataset.color === S.color));
+        }
+        const pos = (e) => { const r = cv.getBoundingClientRect(); return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height, e.pointerType === 'mouse' ? 0.5 : (e.pressure || 0.5)]; };
+        const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+        function segDist(p, a, b) {
+          const dx = b[0] - a[0], dy = b[1] - a[1], l = dx * dx + dy * dy;
+          let t = l ? ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l : 0; t = Math.max(0, Math.min(1, t));
+          return Math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy);
+        }
+        function inPoly(pt, poly) {
+          let ins = false;
+          for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+            if ((poly[i][1] > pt[1]) !== (poly[j][1] > pt[1]) && pt[0] < ((poly[j][0] - poly[i][0]) * (pt[1] - poly[i][1])) / (poly[j][1] - poly[i][1]) + poly[i][0]) ins = !ins;
+          }
+          return ins;
+        }
+        function perfect(pts) {
+          const a = pts[0], z = pts[pts.length - 1];
+          let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+          pts.forEach((q) => { x0 = Math.min(x0, q[0]); y0 = Math.min(y0, q[1]); x1 = Math.max(x1, q[0]); y1 = Math.max(y1, q[1]); });
+          const w = x1 - x0 || 1, h = y1 - y0 || 1, d = Math.hypot(w, h);
+          if (pts.length < 8 || dist(a, z) > d * 0.25) return { kind: 'line', pts: [[a[0], a[1], 0.5], [z[0], z[1], 0.5]] };
+          const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, rx = w / 2, ry = h / 2;
+          let e1 = 0, e2 = 0;
+          pts.forEach((q) => { e1 += Math.abs(Math.hypot((q[0] - cx) / rx, (q[1] - cy) / ry) - 1); e2 += Math.min(Math.min(Math.abs(q[0] - x0), Math.abs(q[0] - x1)) / w, Math.min(Math.abs(q[1] - y0), Math.abs(q[1] - y1)) / h); });
+          if (e1 <= e2 * 1.6) { const o = []; for (let i = 0; i <= 64; i++) { const t = (i / 64) * Math.PI * 2; o.push([cx + rx * Math.cos(t), cy + ry * Math.sin(t), 0.5]); } return { kind: 'shape', pts: o }; }
+          return { kind: 'shape', pts: [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]].map((q) => [q[0], q[1], 0.5]) };
+        }
+        function xf(fn) { S.sel.forEach((i) => { const s = S.strokes[i]; s.pts = s.pts.map((q) => { const r = fn(q[0], q[1]); return [r[0], r[1], q[2]]; }); }); }
+
+        cv.onpointerdown = (e) => {
+          if (S.penOnly && e.pointerType === 'touch') return;
+          e.preventDefault(); cv.setPointerCapture(e.pointerId);
+          const p = pos(e); S.snap = snapshot(); S.pushed = false;
+          if (S.tool === 'lasso') {
+            if (S.sel.length) {
+              const b = selBox(), c = [b.x + b.w / 2, b.y + b.h / 2];
+              if (dist(p, [b.x + b.w, b.y + b.h]) < 24) { pushUndo(S.snap); S.drag = { m: 'scale', c, last: p }; return; }
+              if (dist(p, [c[0], b.y - 28]) < 24) { pushUndo(S.snap); S.drag = { m: 'rot', c, last: p }; return; }
+              if (p[0] > b.x && p[0] < b.x + b.w && p[1] > b.y && p[1] < b.y + b.h) { pushUndo(S.snap); S.drag = { m: 'move', last: p }; return; }
+              S.sel = [];
+            }
+            S.lasso = [p]; render(); return;
+          }
+          if (S.tool === 'objeraser') { S.drag = { m: 'obj' }; eraseObj(p); return; }
+          const eras = S.tool === 'eraser';
+          S.cur = { tool: S.tool, color: S.color, alpha: eras ? 1 : S.alpha, size: eras ? S.size * 3 : S.tool === 'marker' ? S.size * 2.5 : S.size, pts: [p], start: p };
+          S.holdKind = null; clearTimeout(S.hold); S.hold = setTimeout(holdSnap, 550); render();
+        };
+        function holdSnap() {
+          if (!S.cur || S.cur.tool === 'eraser') return;
+          const r = perfect(S.cur.pts); S.cur.pts = r.pts; S.holdKind = r.kind; render();
+        }
+        function eraseObj(p) {
+          const rad = 8 + S.size;
+          const keep = S.strokes.filter((s) => !(s.tool !== 'eraser' && (s.pts.length === 1 ? dist(p, s.pts[0]) < rad + s.size : s.pts.some((q, i) => i && segDist(p, s.pts[i - 1], q) < rad + s.size / 2))));
+          if (keep.length !== S.strokes.length) { if (!S.pushed) { pushUndo(S.snap); S.pushed = true; } S.strokes = keep; S.sel = []; render(); }
+        }
+        cv.onpointermove = (e) => {
+          const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+          for (const ev of (evs.length ? evs : [e])) {
+            const p = pos(ev);
+            if (S.drag) {
+              const d = S.drag;
+              if (d.m === 'obj') eraseObj(p);
+              else if (d.m === 'move') { const dx = p[0] - d.last[0], dy = p[1] - d.last[1]; xf((x, y) => [x + dx, y + dy]); }
+              else if (d.m === 'scale') { const k = Math.max(0.05, dist(p, d.c) / Math.max(1, dist(d.last, d.c))); xf((x, y) => [d.c[0] + (x - d.c[0]) * k, d.c[1] + (y - d.c[1]) * k]); S.sel.forEach((i) => (S.strokes[i].size *= k)); }
+              else if (d.m === 'rot') { const da = Math.atan2(p[1] - d.c[1], p[0] - d.c[0]) - Math.atan2(d.last[1] - d.c[1], d.last[0] - d.c[0]); const cs = Math.cos(da), sn = Math.sin(da); xf((x, y) => [d.c[0] + (x - d.c[0]) * cs - (y - d.c[1]) * sn, d.c[1] + (x - d.c[0]) * sn + (y - d.c[1]) * cs]); }
+              d.last = p;
+            } else if (S.lasso) S.lasso.push(p);
+            else if (S.cur) {
+              const prev = S.cur.pts[S.cur.pts.length - 1];
+              if (S.holdKind === 'line' || S.ruler) { const a = S.cur.start; let q = [p[0], p[1], 0.5];
+                if (S.ruler || ev.shiftKey) { const ang = Math.round(Math.atan2(p[1] - a[1], p[0] - a[0]) / (Math.PI / 12)) * (Math.PI / 12), l = dist(a, p); q = [a[0] + l * Math.cos(ang), a[1] + l * Math.sin(ang), 0.5]; }
+                S.cur.pts = [[a[0], a[1], 0.5], q]; }
+              else if (!S.holdKind) { if (dist(prev, p) > 0.8) S.cur.pts.push(p); if (dist(prev, p) > 4) { clearTimeout(S.hold); S.hold = setTimeout(holdSnap, 550); } }
+            }
+          }
+          if (S.drag || S.lasso || S.cur) render();
+        };
+        cv.onpointerup = cv.onpointercancel = () => {
+          clearTimeout(S.hold);
+          if (S.drag) { S.drag = null; render(); return; }
+          if (S.lasso) {
+            const poly = S.lasso; S.lasso = null; S.sel = [];
+            if (poly.length > 3) S.strokes.forEach((s, i) => { if (s.tool === 'eraser') return; const n = s.pts.filter((q) => inPoly(q, poly)).length; if (n / s.pts.length > 0.5) S.sel.push(i); });
+            render(); return;
+          }
+          if (S.cur) { pushUndo(S.snap); delete S.cur.start; S.strokes.push(S.cur); S.cur = null; S.holdKind = null; render(); }
+        };
+        function undo() { if (!S.undo.length) return; S.redo.push(snapshot()); S.strokes = JSON.parse(S.undo.pop()); S.sel = []; render(); }
+        function redo() { if (!S.redo.length) return; S.undo.push(snapshot()); S.strokes = JSON.parse(S.redo.pop()); S.sel = []; render(); }
+        function close() { document.removeEventListener('keydown', onKey, true); ov.remove(); }
+        function onKey(e) {
+          if (!document.body.contains(ov)) return;
+          const mod = e.ctrlKey || e.metaKey;
+          if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
+          else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
+          else if ((e.key === 'Delete' || e.key === 'Backspace') && S.sel.length && !/input|select/i.test(e.target.tagName)) { e.preventDefault(); $('dw-del').click(); }
+        }
+        document.addEventListener('keydown', onKey, true);
+
+        ov.querySelectorAll('.dw-t').forEach((b) => b.addEventListener('click', () => {
+          S.tool = b.dataset.tool; if (defAlpha[S.tool] != null) { S.alpha = defAlpha[S.tool]; $('dw-alpha').value = Math.round(S.alpha * 100); }
+          if (S.tool !== 'lasso') S.sel = []; paintUi(); render();
+        }));
+        ov.querySelectorAll('.dw-c').forEach((b) => b.addEventListener('click', () => { S.color = b.dataset.color; $('dw-color').value = S.color; paintUi(); }));
+        $('dw-color').addEventListener('input', (e) => { S.color = e.target.value; paintUi(); });
+        $('dw-size').addEventListener('input', (e) => (S.size = +e.target.value));
+        $('dw-alpha').addEventListener('input', (e) => (S.alpha = +e.target.value / 100));
+        $('dw-bg').addEventListener('change', (e) => { S.bg = e.target.value; render(); });
+        $('dw-ruler').addEventListener('change', (e) => (S.ruler = e.target.checked));
+        $('dw-penonly').addEventListener('change', (e) => (S.penOnly = e.target.checked));
+        $('dw-undo').addEventListener('click', undo); $('dw-redo').addEventListener('click', redo);
+        $('dw-clear').addEventListener('click', () => { if (!S.strokes.length) return; pushUndo(snapshot()); S.strokes = []; S.sel = []; render(); });
+        $('dw-del').addEventListener('click', () => { pushUndo(snapshot()); S.strokes = S.strokes.filter((_, i) => !S.sel.includes(i)); S.sel = []; render(); });
+        $('dw-dup').addEventListener('click', () => {
+          pushUndo(snapshot()); const n = S.strokes.length;
+          S.sel.slice().forEach((i) => { const c = JSON.parse(JSON.stringify(S.strokes[i])); c.pts = c.pts.map((q) => [q[0] + 30, q[1] + 30, q[2]]); S.strokes.push(c); });
+          S.sel = S.strokes.map((_, i) => i).filter((i) => i >= n); render();
+        });
+        $('dw-cancel').addEventListener('click', close);
+        $('dw-done').addEventListener('click', () => {
+          if (!S.strokes.some((s) => s.tool !== 'eraser')) { showToast('Le dessin est vide.', 'info'); return; }
+          const url = composite(false).toDataURL('image/png');
+          const res = { kind: 'drawing', url, strokes: S.strokes, bg: S.bg };
+          close(); onDone(res);
+        });
+        paintUi(); render();
+      }
+
+
+    /* =====================================================================
+       GÉNÉRATION AUTOMATIQUE DE FLASHCARDS (IA, réservée aux comptes connectés)
+    ===================================================================== */
+    const AI_MAX_PAYLOAD = 9 * 1024 * 1024;
+    const b64 = (file) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.onerror = rej; r.readAsDataURL(file); });
+
+    async function officeText(file) {
+      const JSZip = (await import('https://cdn.jsdelivr.net/npm/jszip@3.10.1/+esm')).default;
+      const z = await JSZip.loadAsync(await file.arrayBuffer());
+      const names = Object.keys(z.files).filter((n) => /^(word\/document\.xml|ppt\/slides\/slide\d+\.xml|xl\/sharedStrings\.xml|content\.xml)$/.test(n)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      const clean = (x) => x.replace(/<\/(w:p|a:p|text:p|si)>/g, '\n').replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+      let out = '';
+      for (const n of names) out += clean(await z.files[n].async('string')) + '\n';
+      return out;
+    }
+
+    /** Convertit un fichier quelconque en « part » envoyable à la fonction cloud */
+    async function fileToPart(file) {
+      const ext = (file.name.split('.').pop() || '').toLowerCase();
+      if (file.type.startsWith('image/')) {
+        const url = await compressImage(file, 1600);
+        return { type: 'image', name: file.name, media_type: 'image/jpeg', data: url.split(',')[1] };
+      }
+      if (ext === 'pdf' || file.type === 'application/pdf') return { type: 'pdf', name: file.name, data: await b64(file) };
+      if (/^(docx|pptx|xlsx|odt|odp|ods)$/.test(ext)) return { type: 'text', name: file.name, text: await officeText(file) };
+      if (/^(mp3|wav|m4a|mp4|mov|avi|mkv|zip|rar|7z|exe|dmg)$/.test(ext) || file.type.startsWith('audio/') || file.type.startsWith('video/'))
+        throw new Error(`Format non pris en charge : ${file.name}`);
+      const text = await file.text();
+      if ((text.match(/\u0000/g) || []).length > 5) throw new Error(`Fichier illisible (binaire) : ${file.name}`);
+      return { type: 'text', name: file.name, text };
+    }
+
+    function openAiGenModal(deckId) {
+      if (!cloud.user || cloud.user.isAnonymous) {
+        showToast('Connectez-vous pour utiliser la génération automatique.', 'info');
+        openAuthModal('login');
+        return;
+      }
+      const st = { files: [], cards: [] };
+      const decks = appState.data.decks;
+      const inp = 'w-full px-3 py-2 rounded-xl bg-light-bg dark:bg-dark-bg border border-light-border dark:border-dark-border text-sm focus:outline-none focus:ring-2 focus:ring-light-accent/25 dark:focus:ring-dark-accent/50';
+      openModal(`
+        <div class="p-5 sm:p-6 max-h-[90vh] overflow-y-auto">
+          <div class="flex items-center justify-between mb-4">
+            <div>
+              <h3 class="text-lg font-semibold tracking-tight">Générer des flashcards avec l’IA</h3>
+              <p class="text-xs text-light-muted dark:text-dark-muted mt-0.5">PDF, Word, PowerPoint, Excel, images, texte, code, Markdown, CSV…</p>
+            </div>
+            <button type="button" data-close-modal class="p-1.5 rounded-lg text-light-muted hover:bg-light-subtle dark:hover:bg-dark-subtle" aria-label="Fermer">✕</button>
+          </div>
+          <div id="ai-drop" class="border-2 border-dashed border-light-border dark:border-dark-border rounded-2xl p-5 text-center cursor-pointer bg-light-bg/60 dark:bg-dark-bg/60">
+            <input id="ai-file" type="file" multiple class="hidden" />
+            <p id="ai-drop-label" class="text-sm font-medium">Glissez vos fichiers ou cliquez pour parcourir</p>
+          </div>
+          <textarea id="ai-hint" rows="2" maxlength="500" placeholder="Consigne facultative : « seulement les définitions », « niveau lycée », « en anglais »…" class="${inp} mt-3"></textarea>
+          <div class="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label class="text-xs font-semibold uppercase tracking-wider text-light-muted dark:text-dark-muted">Paquet de destination
+              <select id="ai-deck" class="${inp} mt-1.5 normal-case font-normal tracking-normal text-light-text dark:text-dark-text">
+                <option value="__new__">+ Créer un nouveau paquet...</option>
+                ${decks.map((d) => `<option value="${escapeHtml(d.id)}" ${d.id === deckId ? 'selected' : ''}>${escapeHtml(d.name)}</option>`).join('')}
+              </select></label>
+            <label class="text-xs font-semibold uppercase tracking-wider text-light-muted dark:text-dark-muted">Nombre de cartes
+              <select id="ai-count" class="${inp} mt-1.5 normal-case font-normal tracking-normal text-light-text dark:text-dark-text"><option>10</option><option selected>20</option><option>30</option><option>50</option></select></label>
+          </div>
+          <div id="ai-newname-wrap" class="mt-3 ${deckId ? 'hidden' : ''}"><input id="ai-newname" type="text" placeholder="Nom du nouveau paquet (sinon proposé par l’IA)" class="${inp}" /></div>
+          <div id="ai-result" class="mt-4"></div>
+          <div class="mt-5 flex items-center justify-end gap-2.5">
+            <button type="button" data-close-modal class="px-4 py-2.5 rounded-xl text-sm font-medium border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle">Annuler</button>
+            <button id="ai-go" type="button" disabled class="px-5 py-2.5 rounded-xl text-sm font-semibold text-white bg-light-accent dark:bg-dark-accent disabled:opacity-40">Générer</button>
+          </div>
+        </div>`, 'max-w-2xl');
+
+      const $ = (id) => document.getElementById(id);
+      const setFiles = (list) => {
+        st.files = [...list].slice(0, 15);
+        $('ai-drop-label').innerHTML = st.files.length ? st.files.map((f) => escapeHtml(f.name)).join(' · ') : 'Glissez vos fichiers ou cliquez pour parcourir';
+        $('ai-go').disabled = !st.files.length;
+      };
+      $('ai-drop').onclick = () => $('ai-file').click();
+      $('ai-file').onchange = (e) => setFiles(e.target.files);
+      $('ai-drop').ondragover = (e) => e.preventDefault();
+      $('ai-drop').ondrop = (e) => { e.preventDefault(); setFiles(e.dataTransfer.files); };
+      $('ai-deck').onchange = (e) => $('ai-newname-wrap').classList.toggle('hidden', e.target.value !== '__new__');
+
+      function renderResult(title) {
+        const r = $('ai-result');
+        r.innerHTML = `
+          <div class="flex items-center justify-between mb-2 text-xs"><span class="font-semibold uppercase tracking-wider text-light-muted dark:text-dark-muted">${st.cards.length} cartes générées — décochez celles à ignorer</span></div>
+          <div class="space-y-2 max-h-72 overflow-y-auto pr-1">${st.cards.map((c, i) => `
+            <label class="flex gap-3 items-start p-3 rounded-xl border border-light-border dark:border-dark-border text-sm cursor-pointer">
+              <input type="checkbox" data-i="${i}" checked class="mt-1 w-4 h-4 accent-neutral-800 dark:accent-violet-500" />
+              <span><span class="font-medium">${renderCardContent(c.front)}</span><br><span class="text-light-muted dark:text-dark-muted">${renderCardContent(c.back)}</span></span>
+            </label>`).join('')}</div>`;
+        const go = $('ai-go'); go.textContent = 'Ajouter au paquet'; go.disabled = false; go.dataset.mode = 'add';
+        if (title && !$('ai-newname').value.trim()) $('ai-newname').value = title;
+      }
+
+      $('ai-go').onclick = async () => {
+        const go = $('ai-go');
+        if (go.dataset.mode === 'add') {
+          const chosen = [...document.querySelectorAll('#ai-result [data-i]')].filter((c) => c.checked).map((c) => st.cards[+c.dataset.i]);
+          if (!chosen.length) return showToast('Aucune carte sélectionnée.', 'error');
+          let deck;
+          if ($('ai-deck').value === '__new__') {
+            const name = $('ai-newname').value.trim() || 'Paquet généré';
+            deck = { id: generateId('deck'), name, createdAt: Date.now(), updatedAt: Date.now(), cards: [] };
+            appState.data.decks.push(deck);
+          } else deck = getDeckById($('ai-deck').value);
+          if (!deck) return;
+          chosen.forEach((c) => deck.cards.push(createCardObject(c.front, c.back)));
+          closeModal(); renderApp(); await persistDeck(deck);
+          showToast(`${chosen.length} cartes ajoutées à « ${deck.name} ».`, 'success');
+          return;
+        }
+        go.disabled = true; go.textContent = 'Analyse en cours…';
+        $('ai-result').innerHTML = '<p class="text-sm text-light-muted dark:text-dark-muted">Lecture des fichiers puis génération… cela peut prendre jusqu’à une minute.</p>';
+        try {
+          const parts = [];
+          for (const f of st.files) parts.push(await fileToPart(f));
+          if (JSON.stringify(parts).length > AI_MAX_PAYLOAD) throw new Error('Fichiers trop volumineux (9 Mo maximum au total).');
+          const call = httpsCallable(getFunctions(cloud.app, 'europe-west1'), 'generateFlashcards', { timeout: 180000 });
+          const res = await call({ parts, count: +$('ai-count').value, hint: $('ai-hint').value.trim() });
+          st.cards = res.data.cards || [];
+          if (!st.cards.length) throw new Error('Aucune carte n’a pu être générée à partir de ces fichiers.');
+          renderResult(res.data.title);
+        } catch (err) {
+          const msg = { 'functions/not-found': 'La fonction cloud n’est pas encore déployée.', 'functions/unauthenticated': 'Reconnectez-vous puis réessayez.' }[err.code] || err.message || 'Échec de la génération.';
+          $('ai-result').innerHTML = `<p class="text-sm text-rose-600 dark:text-rose-400">${escapeHtml(msg)}</p>`;
+          go.disabled = false; go.textContent = 'Réessayer';
+        }
+      };
+    }
+    document.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-ai-gen]');
+      if (b) openAiGenModal(b.dataset.aiGen || null);
+    });
+
     /** Crée une nouvelle flashcard avec état SRS initialisé */
-    function createCardObject(front, back) {
+    function createCardObject(front, back, media) {
       return {
+        media: media || { front: [], back: [] },
         id: generateId('card'),
         front: String(front || '').trim(),
         back: String(back || '').trim(),
@@ -829,6 +1305,7 @@
       if (!cloud.db || !cloud.user) return;
       const toMigrate = appState.pendingMigrationDecks || [];
       if (toMigrate.length === 0) return;
+      await uploadDeckMedia(toMigrate);
 
       try {
         setSyncStatus('syncing');
@@ -914,6 +1391,7 @@
     async function handleUserSignedIn(user) {
       unsubscribeCloudListeners();
       cloud.user = user;
+      mediaTried.clear();
       setSyncStatus('syncing');
 
       const { profileDoc, decksCol, deckDoc } = getUserFirestoreRefs(user.uid);
@@ -1970,6 +2448,7 @@
       backdrop.classList.remove('flex');
       container.innerHTML = '';
       appState.csvImportState = null;
+      if (appState.modalCleanup) { appState.modalCleanup(); appState.modalCleanup = null; }
     }
 
     function openConfirmModal({ title, message, confirmLabel = 'Confirmer', danger = false, onConfirm }) {
@@ -2133,10 +2612,11 @@
               <textarea
                 id="card-front-input"
                 rows="3"
-                required
+                
                 placeholder="Écrivez la question, le mot ou le concept..."
                 class="w-full px-3.5 py-2.5 rounded-xl bg-light-bg dark:bg-dark-bg border border-light-border dark:border-dark-border text-sm focus:outline-none focus:ring-2 focus:ring-light-accent/25 dark:focus:ring-dark-accent/50 resize-y"
               >${isEdit ? escapeHtml(existingCard.front) : ''}</textarea>
+              <div data-media-bar="front" class="mt-2"></div>
             </div>
 
             <div>
@@ -2146,10 +2626,11 @@
               <textarea
                 id="card-back-input"
                 rows="4"
-                required
+                
                 placeholder="Écrivez la réponse détaillée..."
                 class="w-full px-3.5 py-2.5 rounded-xl bg-light-bg dark:bg-dark-bg border border-light-border dark:border-dark-border text-sm focus:outline-none focus:ring-2 focus:ring-light-accent/25 dark:focus:ring-dark-accent/50 resize-y"
               >${isEdit ? escapeHtml(existingCard.back) : ''}</textarea>
+              <div data-media-bar="back" class="mt-2"></div>
             </div>
           </div>
 
@@ -2185,11 +2666,51 @@
       const deckSelect = document.getElementById('card-deck-select');
       frontInput?.focus();
 
+        /* --- Images & dessins du recto / verso --- */
+        const draft = { front: isEdit ? [...cardMedia(existingCard, 'front')] : [], back: isEdit ? [...cardMedia(existingCard, 'back')] : [] };
+        const original = new Set([...draft.front, ...draft.back]);
+        const added = new Set();
+        appState.modalCleanup = () => added.forEach(delMedia);
+        const sbtn = 'px-2.5 py-1.5 rounded-lg border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle text-xs font-medium';
+        async function addImageFile(side, file) {
+          if (!file || !file.type.startsWith('image/')) return;
+          try {
+            const id = generateId('media');
+            putMedia(id, { kind: 'image', url: await compressImage(file) });
+            draft[side].push(id); added.add(id); renderBars();
+          } catch (err) { showToast('Image illisible.', 'error'); }
+        }
+        function renderBars() {
+          ['front', 'back'].forEach((side) => {
+            const bar = document.querySelector(`[data-media-bar="${side}"]`);
+            if (!bar) return;
+            bar.innerHTML = `
+              <div class="flex flex-wrap gap-2 mb-2">${draft[side].map((id) => { const m = mediaCache.get(id); if (!m) return '';
+                return `<div class="relative"><img src="${m.url}" class="h-16 w-16 object-cover rounded-lg border border-light-border dark:border-dark-border bg-white" />
+                  <button type="button" data-rm="${id}" class="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-rose-600 text-white text-xs leading-none">×</button>
+                  ${m.kind === 'drawing' ? `<button type="button" data-ed="${id}" class="absolute bottom-0.5 left-0.5 px-1 rounded bg-black/65 text-white text-[10px]">Éditer</button>` : ''}</div>`; }).join('')}</div>
+              <div class="flex flex-wrap items-center gap-2">
+                <button type="button" data-add-img class="${sbtn}">Image</button>
+                <button type="button" data-add-draw class="${sbtn}">Dessin</button>
+                <span class="text-[11px] text-light-muted dark:text-dark-muted">ou collez une image (Ctrl+V)</span>
+              </div>`;
+            bar.querySelector('[data-add-img]').onclick = () => { const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'image/*'; inp.multiple = true; inp.onchange = () => [...inp.files].forEach((f) => addImageFile(side, f)); inp.click(); };
+            bar.querySelector('[data-add-draw]').onclick = () => openDrawingEditor(null, (m) => { const id = generateId('media'); putMedia(id, m); draft[side].push(id); added.add(id); renderBars(); });
+            bar.querySelectorAll('[data-rm]').forEach((b) => (b.onclick = () => { draft[side] = draft[side].filter((x) => x !== b.dataset.rm); if (added.has(b.dataset.rm)) { delMedia(b.dataset.rm); added.delete(b.dataset.rm); } renderBars(); }));
+            bar.querySelectorAll('[data-ed]').forEach((b) => (b.onclick = () => openDrawingEditor(mediaCache.get(b.dataset.ed), (m) => { putMedia(b.dataset.ed, m); renderBars(); })));
+          });
+        }
+        renderBars();
+        [[frontInput, 'front'], [backInput, 'back']].forEach(([el, side]) => el?.addEventListener('paste', (e) => {
+          const f = [...(e.clipboardData?.files || [])].filter((x) => x.type.startsWith('image/'));
+          if (f.length) { e.preventDefault(); f.forEach((x) => addImageFile(side, x)); }
+        }));
+
       async function handleSave(keepOpen) {
         const front = frontInput.value.trim();
         const back = backInput.value.trim();
-        if (!front || !back) {
-          showToast('Veuillez remplir le Recto et le Verso.', 'error');
+        if ((!front && !draft.front.length) || (!back && !draft.back.length)) {
+          showToast('Chaque face doit contenir du texte, une image ou un dessin.', 'error');
           return;
         }
 
@@ -2197,6 +2718,9 @@
           const parentDeck = getDeckById(targetDeckId);
           existingCard.front = front;
           existingCard.back = back;
+          existingCard.media = { front: [...draft.front], back: [...draft.back] };
+          original.forEach((id) => { if (!draft.front.includes(id) && !draft.back.includes(id)) delMedia(id); });
+          added.clear();
           closeModal();
           renderApp();
           if (parentDeck) await persistDeck(parentDeck);
@@ -2204,13 +2728,15 @@
         } else {
           const chosenDeck = getDeckById(deckSelect ? deckSelect.value : targetDeckId);
           if (!chosenDeck) return;
-          chosenDeck.cards.push(createCardObject(front, back));
+          chosenDeck.cards.push(createCardObject(front, back, { front: [...draft.front], back: [...draft.back] }));
+          added.clear();
           renderApp();
           persistDeck(chosenDeck);
 
           if (keepOpen) {
             frontInput.value = '';
             backInput.value = '';
+            draft.front = []; draft.back = []; renderBars();
             frontInput.focus();
             showToast(`Carte ajoutée à « ${chosenDeck.name} ».`, 'success');
           } else {
@@ -2262,7 +2788,7 @@
         detectedDelimiter: ',',
         skipHeader: false,
         swapSides: false,
-        targetDeckId: defaultDeckId || (decks[0] ? decks[0].id : '__new__'),
+        targetDeckId: defaultDeckId || '__new__',
         newDeckName: '',
         parsedCards: [],
       };
@@ -2656,9 +3182,7 @@ Merci;Thank you
       appState.view = 'study';
 
       if (mode === 'free') {
-        const shuffledIds = [...deck.cards]
-          .sort(() => Math.random() - 0.5)
-          .map((c) => c.id);
+        const shuffledIds = shuffleArray(deck.cards).map((c) => c.id);
 
         appState.study = {
           deckId,
@@ -2716,7 +3240,7 @@ Merci;Thank you
         .sort((a, b) => a.due - b.due);
 
       if (readyLearning.length > 0) {
-        session.currentCardId = readyLearning[0].id;
+        session.currentCardId = pickRandom(readyLearning, session.currentCardId).id;
         session.completed = false;
         return;
       }
@@ -2727,7 +3251,7 @@ Merci;Thank you
         .sort((a, b) => a.due - b.due);
 
       if (dueReviews.length > 0) {
-        session.currentCardId = dueReviews[0].id;
+        session.currentCardId = pickRandom(dueReviews, session.currentCardId).id;
         session.completed = false;
         return;
       }
@@ -2735,7 +3259,7 @@ Merci;Thank you
       // 3. Nouvelles cartes
       const newCards = deck.cards.filter((c) => c.status === 'new');
       if (newCards.length > 0) {
-        session.currentCardId = newCards[0].id;
+        session.currentCardId = pickRandom(newCards, session.currentCardId).id;
         session.completed = false;
         return;
       }
@@ -2839,6 +3363,7 @@ Merci;Thank you
     }
 
     function renderApp() {
+      setTimeout(loadMissingMedia, 0);
       updateHeaderStats();
       updateHeaderAccountUI();
       clearWaitingTimer();
@@ -2909,7 +3434,8 @@ Merci;Thank you
                 <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
                 Importer CSV
               </button>
-              <button
+              <button type="button" data-ai-gen="" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-sm font-medium bg-violet-50 dark:bg-violet-500/15 text-violet-700 dark:text-violet-300 border border-violet-200/80 dark:border-violet-500/30 hover:opacity-90 transition-opacity" title="Générer des cartes depuis vos fichiers">Générer avec l’IA</button>
+                <button
                 id="dash-add-card-btn"
                 type="button"
                 class="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-sm font-medium bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle transition-colors shadow-soft"
@@ -3007,6 +3533,7 @@ Merci;Thank you
               confirmLabel: 'Supprimer',
               danger: true,
               onConfirm: async () => {
+                deck.cards.forEach(delCardMedia);
                 appState.data.decks = appState.data.decks.filter((d) => d.id !== deckId);
                 renderApp();
                 await removeDeckPersistence(deckId);
@@ -3125,6 +3652,7 @@ Merci;Thank you
             >
               Gérer
             </button>
+              ${c.total > 0 ? `<button type="button" data-deck-action="free" data-deck-id="${escapeHtml(deck.id)}" class="py-2.5 px-3 rounded-xl text-sm font-medium border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle transition-colors" title="Réviser toutes les cartes dans un ordre aléatoire">Aléatoire</button>` : ''}
           </div>
         </article>
       `;
@@ -3189,6 +3717,8 @@ Merci;Thank you
               <button id="manage-study-btn" type="button" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-sm font-medium bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle transition-colors">
                 ${counts.totalDue > 0 ? `Étudier (${counts.totalDue})` : 'Révision libre'}
               </button>
+              <button type="button" data-ai-gen="${deck.id}" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-sm font-medium bg-violet-50 dark:bg-violet-500/15 text-violet-700 dark:text-violet-300 border border-violet-200/80 dark:border-violet-500/30 hover:opacity-90 transition-opacity" title="Générer des cartes depuis vos fichiers">Générer avec l’IA</button>
+                <button id="manage-random-btn" type="button" class="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-sm font-medium bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle transition-colors" title="Toutes les cartes du paquet, dans un ordre aléatoire">Aléatoire</button>
               <button id="manage-import-btn" type="button" class="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-sm font-medium bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle transition-colors">
                 Importer CSV
               </button>
@@ -3271,6 +3801,7 @@ Merci;Thank you
       });
       document.getElementById('manage-import-btn')?.addEventListener('click', () => openCsvImportModal(deck.id));
       document.getElementById('manage-export-btn')?.addEventListener('click', () => exportDeckToCSV(deck.id));
+      document.getElementById('manage-random-btn')?.addEventListener('click', () => startStudySession(deck.id, 'free'));
 
       document.getElementById('manage-reset-deck-btn')?.addEventListener('click', () => {
         openConfirmModal({
@@ -3334,6 +3865,7 @@ Merci;Thank you
               confirmLabel: 'Supprimer',
               danger: true,
               onConfirm: async () => {
+                delCardMedia(card);
                 deck.cards = deck.cards.filter((c) => c.id !== cardId);
                 renderApp();
                 await persistDeck(deck);
@@ -3362,11 +3894,11 @@ Merci;Thank you
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
               <div class="text-[11px] font-semibold uppercase tracking-wider text-light-muted dark:text-dark-muted mb-1">Recto</div>
-              <div class="text-sm leading-relaxed break-words">${renderCardContent(card.front)}</div>
+              <div class="text-sm leading-relaxed break-words">${renderCardContent(card.front)}${mediaHTML(cardMedia(card, 'front'), 'max-h-24')}</div>
             </div>
             <div class="md:border-l md:border-light-border/80 md:dark:border-dark-border/80 md:pl-4">
               <div class="text-[11px] font-semibold uppercase tracking-wider text-light-muted dark:text-dark-muted mb-1">Verso</div>
-              <div class="text-sm leading-relaxed text-light-muted dark:text-dark-muted break-words">${renderCardContent(card.back)}</div>
+              <div class="text-sm leading-relaxed text-light-muted dark:text-dark-muted break-words">${renderCardContent(card.back)}${mediaHTML(cardMedia(card, 'back'), 'max-h-24')}</div>
             </div>
           </div>
 
@@ -3624,7 +4156,7 @@ Merci;Thank you
                 </div>
 
                 <div class="my-auto py-8 text-center text-lg sm:text-2xl font-medium leading-relaxed break-words">
-                  ${renderCardContent(card.front)}
+                  ${renderCardContent(card.front)}${mediaHTML(cardMedia(card, 'front'), 'max-h-56 sm:max-h-72')}
                 </div>
 
                 <div class="text-center text-xs text-light-muted/80 dark:text-dark-muted/80">
@@ -3642,7 +4174,7 @@ Merci;Thank you
                 </div>
 
                 <div class="my-auto py-4 text-center text-base sm:text-xl leading-relaxed break-words">
-                  ${renderCardContent(card.back)}
+                  ${renderCardContent(card.back)}${mediaHTML(cardMedia(card, 'back'), 'max-h-56 sm:max-h-72')}
                 </div>
 
                 <div class="pt-3 text-center text-xs text-light-muted/75 dark:text-dark-muted/75">
@@ -3791,7 +4323,7 @@ Merci;Thank you
       });
 
       document.getElementById('header-import-btn')?.addEventListener('click', () => {
-        openCsvImportModal(appState.view === 'manage' ? appState.activeDeckId : null);
+        openCsvImportModal(appState.view === 'manage' || appState.view === 'study' ? appState.activeDeckId : null);
       });
 
       document.getElementById('header-account-btn')?.addEventListener('click', (e) => {
@@ -3819,6 +4351,7 @@ Merci;Thank you
       });
 
       document.addEventListener('keydown', (e) => {
+        if (document.getElementById('draw-overlay')) return;
         const modalOpen = !document.getElementById('modal-backdrop').classList.contains('hidden');
 
         if (e.key === 'Escape') {
@@ -3873,8 +4406,9 @@ Merci;Thank you
     /* =====================================================================
        14. INITIALISATION AU CHARGEMENT
     ===================================================================== */
-    function init() {
+    async function init() {
       setupGlobalListeners();
+      try { await openMediaDb(); } catch (e) { console.warn('IndexedDB indisponible', e); }
       initFirebaseAndAuth();
     }
 

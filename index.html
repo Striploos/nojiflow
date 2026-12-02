@@ -205,16 +205,14 @@
         </div>
 
         <!-- Série de jours (Streak) -->
-        <div
-          class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border shadow-soft text-xs sm:text-sm"
-          title="Série de jours consécutifs"
-        >
-          <svg class="w-4 h-4 text-orange-500 dark:text-amber-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <button id="header-streak-btn" type="button"
+          class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border shadow-soft text-xs sm:text-sm" title="Ma série : voir le calendrier">
+          <svg id="header-flame" class="w-4 h-4 text-orange-500 dark:text-amber-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"></path>
           </svg>
           <span id="header-streak" class="font-semibold tabular-nums">0</span>
           <span class="text-light-muted dark:text-dark-muted hidden lg:inline">j</span>
-        </div>
+        </button>
 
         <!-- Bouton Import CSV rapide -->
         <button
@@ -241,6 +239,7 @@
           >
             <!-- Pastille de statut de synchronisation -->
             <span id="header-sync-dot" class="w-2 h-2 rounded-full bg-neutral-400 shrink-0"></span>
+            <span id="header-avatar" class="hidden w-5 h-5 rounded-full items-center justify-center text-[11px] shrink-0"></span>
             <span id="header-account-label" class="truncate">Connexion</span>
             <svg class="w-3.5 h-3.5 text-light-muted dark:text-dark-muted shrink-0 hidden sm:block" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <polyline points="6 9 12 15 18 9"></polyline>
@@ -353,6 +352,8 @@
       onSnapshot,
       collection,
       writeBatch,
+      updateDoc,
+      arrayUnion,
     } from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js';
     import { getFunctions, httpsCallable } from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-functions.js';
 
@@ -397,7 +398,9 @@
     const appState = {
       data: {
         decks: [],
-        stats: { reviewedToday: 0, lastReviewDate: null, streak: 0 },
+        stats: { reviewedToday: 0, lastReviewDate: null, streak: 0, activeDays: [] },
+        folders: [],
+        profile: { name: '', emoji: '🙂', color: '#7c3aed', bio: '', goal: 1 },
       },
       // Mémoire tampon locale (mode invité + détection de paquets à migrer vers le cloud)
       guestBackupDecks: [],
@@ -610,13 +613,14 @@
         });
       }
       function idbPut(id, v) { try { mediaDb && mediaDb.transaction('m', 'readwrite').objectStore('m').put(v, id); } catch (e) {} }
-      const mediaDocRef = (id) => doc(cloud.db, 'artifacts', appId, 'users', cloud.user.uid, 'media', id);
+      const mediaDocRef = (id) => doc(cloud.db, 'artifacts', appId, 'media', id);
+      const legacyMediaRef = (id) => doc(cloud.db, 'artifacts', appId, 'users', cloud.user.uid, 'media', id);
       async function cloudPutMedia(id, val) {
         if (!cloud.db || !cloud.user) return;
         try {
           let sj = val.strokes ? JSON.stringify(val.strokes) : null;
           if (sj && sj.length + val.url.length > 900000) sj = null;
-          await setDoc(mediaDocRef(id), { kind: val.kind, url: val.url, strokesJson: sj, bg: val.bg || null, updatedAt: Date.now() });
+          await setDoc(mediaDocRef(id), { ownerUid: cloud.user.uid, kind: val.kind, url: val.url, strokesJson: sj, bg: val.bg || null, updatedAt: Date.now() });
         } catch (e) {
           console.error('Média cloud :', e);
           if (!cloud.mediaWarned) { cloud.mediaWarned = true; showToast('Média non synchronisé : vérifiez les règles Firestore (sous-collection media).', 'error'); }
@@ -644,7 +648,7 @@
           try {
             let v = await idbGet(id);
             if (!v && cloud.db && cloud.user) {
-              const s = await getDoc(mediaDocRef(id));
+              let s = await getDoc(mediaDocRef(id)); if (!s.exists()) s = await getDoc(legacyMediaRef(id));
               if (s.exists()) { const d = s.data(); v = { kind: d.kind, url: d.url, bg: d.bg || undefined, strokes: d.strokesJson ? JSON.parse(d.strokesJson) : undefined }; idbPut(id, v); }
             }
             if (v) { mediaCache.set(id, v); got = true; }
@@ -677,14 +681,29 @@
           img.src = u;
         });
       }
+      function secureRandom() {
+        try { return crypto.getRandomValues(new Uint32Array(1))[0] / 4294967296; } catch (e) { return Math.random(); }
+      }
+      function drawWeighted(pool, weightFn, session) {
+        const memo = session.recent || (session.recent = []);
+        const size = Math.min(6, pool.length - 1);
+        const banned = size > 0 ? memo.slice(-size) : [];
+        let cands = pool.filter((c) => !banned.includes(c.id));
+        if (!cands.length) cands = pool;
+        const total = cands.reduce((t, c) => t + weightFn(c), 0);
+        let r = secureRandom() * total, chosen = cands[cands.length - 1];
+        for (const c of cands) { r -= weightFn(c); if (r < 0) { chosen = c; break; } }
+        memo.push(chosen.id); if (memo.length > 12) memo.shift();
+        return chosen;
+      }
       function shuffleArray(arr) {
         const a = [...arr];
-        for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+        for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(secureRandom() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
         return a;
       }
       function pickRandom(arr, avoidId) {
         const pool = arr.length > 1 ? arr.filter((c) => c.id !== avoidId) : arr;
-        return pool[Math.floor(Math.random() * pool.length)];
+        return pool[Math.floor(secureRandom() * pool.length)];
       }
 
       /* ---- Éditeur de dessin (vectoriel, style Notes d'Apple) ---- */
@@ -1061,6 +1080,298 @@
       if (b) openAiGenModal(b.dataset.aiGen || null);
     });
 
+    /* =====================================================================
+       PROFIL, SÉRIE (CALENDRIER), DOSSIERS, PARTAGE DE PAQUETS
+    ===================================================================== */
+    Object.assign(cloud, { sharedContent: {}, sharedUnsubs: {}, sharedSig: {}, ownDecksRaw: [] });
+    appState.collapsed = new Set();
+    appState.pendingFolderId = null;
+    const F_INPUT = 'w-full px-3.5 py-2.5 rounded-xl bg-light-bg dark:bg-dark-bg border border-light-border dark:border-dark-border focus:outline-none focus:ring-2 focus:ring-light-accent/25 dark:focus:ring-dark-accent/50 text-sm';
+    const F_BTN = 'px-4 py-2.5 rounded-xl text-sm font-medium border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle';
+    const F_PRIMARY = 'px-4 py-2.5 rounded-xl text-sm font-semibold text-white bg-light-accent hover:bg-light-accentHover dark:bg-dark-accent dark:hover:bg-dark-accentHover';
+    const FLAME_PATH = 'M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z';
+
+    /* ---- Préférences locales (mode invité) ---- */
+    function saveLocalPrefs() {
+      try { localStorage.setItem('nojiflow_prefs', JSON.stringify({ profile: appState.data.profile, folders: appState.data.folders })); } catch (e) {}
+    }
+    function loadLocalPrefs() {
+      try {
+        const p = JSON.parse(localStorage.getItem('nojiflow_prefs') || 'null');
+        if (p) { appState.data.profile = { ...appState.data.profile, ...(p.profile || {}) }; appState.data.folders = Array.isArray(p.folders) ? p.folders : []; }
+      } catch (e) {}
+    }
+
+    /* ---- Profil personnalisé ---- */
+    const AVATAR_EMOJIS = ['🙂', '😎', '🤓', '🦊', '🐼', '🐙', '🦉', '🐱', '🐶', '🦄', '🚀', '🌙', '⭐', '🔥', '🎓', '📚', '🧠', '🎧', '🌸', '🍀', '⚡', '🎯', '🧩', '🌊'];
+    const AVATAR_COLORS = ['#7c3aed', '#2563eb', '#0891b2', '#059669', '#d97706', '#dc2626', '#db2777', '#475569'];
+    function openProfileModal() {
+      const P = { ...appState.data.profile };
+      if (!P.name && cloud.user) P.name = cloud.user.displayName || (cloud.user.email || '').split('@')[0] || '';
+      openModal(`
+        <form id="profile-form" class="p-6 max-h-[90vh] overflow-y-auto">
+          <div class="flex items-center justify-between mb-4"><h3 class="text-lg font-semibold tracking-tight">Mon profil</h3>
+            <button type="button" data-close-modal class="p-1.5 rounded-lg text-light-muted hover:bg-light-subtle dark:hover:bg-dark-subtle" aria-label="Fermer">✕</button></div>
+          <div class="flex items-center gap-4 mb-5">
+            <div id="pf-preview" class="w-16 h-16 rounded-full flex items-center justify-center text-3xl shrink-0"></div>
+            <div class="min-w-0"><div id="pf-name-prev" class="font-semibold truncate"></div><div id="pf-bio-prev" class="text-xs text-light-muted dark:text-dark-muted break-words"></div></div>
+          </div>
+          <label class="block text-sm font-medium mb-1.5">Pseudo</label>
+          <input id="pf-name" maxlength="30" value="${escapeHtml(P.name || '')}" placeholder="Votre pseudo" class="${F_INPUT}" />
+          <label class="block text-sm font-medium mt-4 mb-1.5">Avatar</label>
+          <div class="flex flex-wrap gap-1.5">${AVATAR_EMOJIS.map((e) => `<button type="button" data-emoji="${e}" class="w-9 h-9 rounded-xl text-lg border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle">${e}</button>`).join('')}</div>
+          <label class="block text-sm font-medium mt-4 mb-1.5">Couleur</label>
+          <div class="flex flex-wrap gap-2">${AVATAR_COLORS.map((c) => `<button type="button" data-color="${c}" class="w-7 h-7 rounded-full border-2 border-transparent" style="background:${c}"></button>`).join('')}</div>
+          <label class="block text-sm font-medium mt-4 mb-1.5">À propos de moi</label>
+          <textarea id="pf-bio" rows="2" maxlength="140" placeholder="Une courte présentation (facultatif)" class="${F_INPUT}">${escapeHtml(P.bio || '')}</textarea>
+          <label class="block text-sm font-medium mt-4 mb-1.5">Objectif quotidien</label>
+          <select id="pf-goal" class="${F_INPUT}">${[1, 5, 10, 20, 30, 50].map((n) => `<option value="${n}" ${+P.goal === n ? 'selected' : ''}>${n} carte${n > 1 ? 's' : ''} par jour</option>`).join('')}</select>
+          <p class="text-xs text-light-muted dark:text-dark-muted mt-1.5">Votre flamme s’allume chaque jour où cet objectif est atteint.</p>
+          <div class="mt-6 flex justify-end gap-2.5"><button type="button" data-close-modal class="${F_BTN}">Annuler</button><button type="submit" class="${F_PRIMARY}">Enregistrer</button></div>
+        </form>`, 'max-w-md');
+      const $ = (id) => document.getElementById(id);
+      const paint = () => {
+        $('pf-preview').style.background = P.color + '33'; $('pf-preview').textContent = P.emoji;
+        $('pf-name-prev').textContent = $('pf-name').value || 'Sans pseudo'; $('pf-bio-prev').textContent = $('pf-bio').value;
+        document.querySelectorAll('#profile-form [data-color]').forEach((b) => (b.style.borderColor = b.dataset.color === P.color ? 'currentColor' : 'transparent'));
+        document.querySelectorAll('#profile-form [data-emoji]').forEach((b) => b.classList.toggle('ring-2', b.dataset.emoji === P.emoji));
+      };
+      document.querySelectorAll('#profile-form [data-emoji]').forEach((b) => (b.onclick = () => { P.emoji = b.dataset.emoji; paint(); }));
+      document.querySelectorAll('#profile-form [data-color]').forEach((b) => (b.onclick = () => { P.color = b.dataset.color; paint(); }));
+      $('pf-name').oninput = paint; $('pf-bio').oninput = paint; paint();
+      $('profile-form').onsubmit = (e) => {
+        e.preventDefault();
+        P.name = $('pf-name').value.trim(); P.bio = $('pf-bio').value.trim(); P.goal = +$('pf-goal').value || 1;
+        appState.data.profile = P;
+        if (cloud.user && !cloud.user.isAnonymous && P.name && P.name !== cloud.user.displayName) updateProfile(cloud.user, { displayName: P.name }).catch(() => {});
+        persistProfile(); updateHeaderAccountUI(); updateHeaderStats(); closeModal(); showToast('Profil mis à jour.', 'success');
+      };
+    }
+
+    /* ---- Série de jours : calendrier ---- */
+    function openStreakModal() {
+      const st = appState.data.stats;
+      normalizeDailyStats(st);
+      const days = new Set(st.activeDays || []);
+      const goal = (appState.data.profile && appState.data.profile.goal) || 1;
+      const view = new Date(); view.setDate(1);
+      openModal('<div id="streak-body" class="p-6"></div>', 'max-w-sm');
+      const flame = (c, fill) => `<svg viewBox="0 0 24 24" class="w-5 h-5" fill="${fill ? c : 'none'}" stroke="${c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${FLAME_PATH}"></path></svg>`;
+      function draw() {
+        const y = view.getFullYear(), m = view.getMonth(), todayKey = getLocalDateKey();
+        const first = (new Date(y, m, 1).getDay() + 6) % 7, dim = new Date(y, m + 1, 0).getDate();
+        const lit = days.has(todayKey);
+        let cells = '';
+        for (let i = 0; i < first; i++) cells += '<span></span>';
+        for (let d = 1; d <= dim; d++) {
+          const key = getLocalDateKey(new Date(y, m, d)), active = days.has(key), future = key > todayKey, today = key === todayKey;
+          cells += `<div class="flex flex-col items-center"><span class="w-9 h-9 rounded-full flex items-center justify-center ${active ? 'bg-orange-100 dark:bg-orange-500/20' : 'bg-light-subtle dark:bg-dark-subtle'} ${today ? 'ring-2 ring-orange-400' : ''}">${future ? `<span class="text-xs opacity-30">${d}</span>` : active ? flame('#f97316', true) : flame('#a3a3a3', false)}</span><span class="text-[10px] mt-0.5 ${future ? 'opacity-30' : 'text-light-muted dark:text-dark-muted'}">${d}</span></div>`;
+        }
+        document.getElementById('streak-body').innerHTML = `
+          <div class="flex items-center justify-between mb-4"><h3 class="text-lg font-semibold tracking-tight">Ma série</h3>
+            <button type="button" data-close-modal class="p-1.5 rounded-lg text-light-muted hover:bg-light-subtle dark:hover:bg-dark-subtle" aria-label="Fermer">✕</button></div>
+          <div class="flex items-center gap-3 mb-4">
+            <span class="w-12 h-12 rounded-2xl flex items-center justify-center ${lit ? 'bg-orange-100 dark:bg-orange-500/20' : 'bg-light-subtle dark:bg-dark-subtle'}"><svg viewBox="0 0 24 24" class="w-7 h-7" fill="${lit ? '#f97316' : 'none'}" stroke="${lit ? '#f97316' : '#a3a3a3'}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${FLAME_PATH}"></path></svg></span>
+            <div><div class="text-2xl font-bold tabular-nums">${st.streak || 0} jour${(st.streak || 0) > 1 ? 's' : ''}</div>
+              <div class="text-xs text-light-muted dark:text-dark-muted">${lit ? 'Flamme allumée aujourd’hui' : `Encore ${Math.max(1, goal - (st.reviewedToday || 0))} carte${goal - (st.reviewedToday || 0) > 1 ? 's' : ''} pour allumer votre flamme`}</div></div>
+          </div>
+          <div class="grid grid-cols-3 gap-2 mb-5 text-center">
+            <div class="rounded-xl bg-light-subtle dark:bg-dark-subtle p-2.5"><div class="font-bold tabular-nums">${bestStreak([...days])}</div><div class="text-[10px] text-light-muted dark:text-dark-muted">Meilleure série</div></div>
+            <div class="rounded-xl bg-light-subtle dark:bg-dark-subtle p-2.5"><div class="font-bold tabular-nums">${days.size}</div><div class="text-[10px] text-light-muted dark:text-dark-muted">Jours actifs</div></div>
+            <div class="rounded-xl bg-light-subtle dark:bg-dark-subtle p-2.5"><div class="font-bold tabular-nums">${st.reviewedToday || 0}/${goal}</div><div class="text-[10px] text-light-muted dark:text-dark-muted">Aujourd’hui</div></div>
+          </div>
+          <div class="flex items-center justify-between mb-2"><button type="button" data-nav="-1" class="px-2.5 py-1 rounded-lg hover:bg-light-subtle dark:hover:bg-dark-subtle">‹</button>
+            <span class="text-sm font-semibold capitalize">${view.toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' })}</span>
+            <button type="button" data-nav="1" class="px-2.5 py-1 rounded-lg hover:bg-light-subtle dark:hover:bg-dark-subtle">›</button></div>
+          <div class="grid grid-cols-7 gap-y-1.5 text-center text-[10px] uppercase text-light-muted dark:text-dark-muted mb-1">${['L', 'M', 'M', 'J', 'V', 'S', 'D'].map((d) => `<span>${d}</span>`).join('')}</div>
+          <div class="grid grid-cols-7 gap-y-1.5">${cells}</div>`;
+        document.querySelectorAll('#streak-body [data-nav]').forEach((b) => (b.onclick = () => { view.setMonth(view.getMonth() + +b.dataset.nav); draw(); }));
+      }
+      draw();
+    }
+
+    /* ---- Dossiers ---- */
+    function renderFolderSections(decks, now) {
+      const folders = appState.data.folders || [];
+      const grid = (list) => (list.length ? `<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">${list.map((d) => renderDeckCardHTML(d, now)).join('')}</div>` : '');
+      const loose = decks.filter((d) => !folders.some((f) => f.id === d.folderId));
+      const ib = 'p-1.5 rounded-lg text-xs text-light-muted dark:text-dark-muted hover:bg-light-subtle dark:hover:bg-dark-subtle';
+      const sections = folders.map((f) => {
+        const list = decks.filter((d) => d.folderId === f.id);
+        return `<details data-folder-sec="${escapeHtml(f.id)}" ${appState.collapsed.has(f.id) ? '' : 'open'} class="mb-6 rounded-2xl border border-light-border dark:border-dark-border bg-light-card/50 dark:bg-dark-card/50 p-4">
+          <summary class="flex items-center gap-2 cursor-pointer select-none list-none">
+            <svg class="w-5 h-5 text-light-muted dark:text-dark-accentSoft shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg>
+            <span class="font-semibold truncate">${escapeHtml(f.name)}</span><span class="text-xs text-light-muted dark:text-dark-muted">${list.length} paquet${list.length > 1 ? 's' : ''}</span>
+            <span class="ml-auto flex items-center gap-0.5">
+              <button type="button" data-folder-action="add-deck" data-folder-id="${escapeHtml(f.id)}" class="${ib}">+ Paquet</button>
+              <button type="button" data-folder-action="rename" data-folder-id="${escapeHtml(f.id)}" class="${ib}">Renommer</button>
+              <button type="button" data-folder-action="delete" data-folder-id="${escapeHtml(f.id)}" class="${ib} hover:text-rose-600">Supprimer</button></span>
+          </summary>
+          <div class="mt-4">${grid(list) || '<p class="text-sm text-light-muted dark:text-dark-muted">Dossier vide : déplacez-y un paquet depuis sa page « Gérer ».</p>'}</div></details>`;
+      }).join('');
+      return `${sections}${loose.length && folders.length ? '<h3 class="text-xs font-semibold uppercase tracking-wider text-light-muted dark:text-dark-muted mb-3">Sans dossier</h3>' : ''}${grid(loose)}`;
+    }
+    function openFolderModal(folder, assignDeckId) {
+      openModal(`<form id="folder-form" class="p-6"><h3 class="text-lg font-semibold tracking-tight mb-4">${folder ? 'Renommer le dossier' : 'Nouveau dossier'}</h3>
+        <input id="folder-name" required maxlength="60" value="${folder ? escapeHtml(folder.name) : ''}" placeholder="Ex : Réseaux, Semestre 3…" class="${F_INPUT}" />
+        <div class="mt-6 flex justify-end gap-2.5"><button type="button" data-close-modal class="${F_BTN}">Annuler</button><button type="submit" class="${F_PRIMARY}">Enregistrer</button></div></form>`, 'max-w-md');
+      const inp = document.getElementById('folder-name'); inp.focus(); inp.select();
+      document.getElementById('folder-form').onsubmit = (e) => {
+        e.preventDefault();
+        const name = inp.value.trim(); if (!name) return;
+        let f = folder;
+        if (f) f.name = name; else { f = { id: generateId('fld'), name }; appState.data.folders.push(f); }
+        const d = assignDeckId && getDeckById(assignDeckId);
+        if (d) { d.folderId = f.id; persistDeck(d); }
+        persistProfile(); closeModal(); renderApp();
+      };
+    }
+    document.addEventListener('toggle', (e) => {
+      const el = e.target, id = el.dataset && el.dataset.folderSec;
+      if (id) { if (el.open) appState.collapsed.delete(id); else appState.collapsed.add(id); }
+    }, true);
+    document.addEventListener('change', (e) => {
+      if (e.target.id !== 'manage-folder-select') return;
+      const deck = getDeckById(e.target.dataset.deck); if (!deck) return;
+      if (e.target.value === '__new__') { e.target.value = deck.folderId || ''; openFolderModal(null, deck.id); return; }
+      deck.folderId = e.target.value || null; persistDeck(deck); showToast('Paquet déplacé.', 'success');
+    });
+
+    /* ---- Paquets partagés (collaboration) ---- */
+    const blankSrs = () => ({ status: 'new', step: 0, interval: 0, ease: 2.5, reps: 0, lapses: 0, due: 0 });
+    const normCards = (arr) => arr.map((c) => ({ id: c.id, front: c.front, back: c.back, media: c.media || { front: [], back: [] }, createdAt: c.createdAt || 0 }));
+    const sharedDocRef = (id) => doc(cloud.db, 'artifacts', appId, 'shared', id);
+    const joinIdFrom = (t) => { const m = String(t || '').match(/[a-f0-9]{32}/i); return m ? m[0].toLowerCase() : null; };
+    try { const j = joinIdFrom(location.search); if (j) { sessionStorage.setItem('nojiflow_join', j); history.replaceState(null, '', location.pathname); } } catch (e) {}
+
+    /** Assemble les paquets personnels et les paquets partagés (contenu commun + progression propre à chacun) */
+    function composeDecks() {
+      const out = cloud.ownDecksRaw.map((d) => {
+        if (!d.shareId) return d;
+        const sc = cloud.sharedContent[d.shareId], prog = d.progress || {};
+        const cards = (sc ? sc.cards : []).map((c) => ({ ...blankSrs(), ...(prog[c.id] || {}), ...c }));
+        return { ...d, name: sc ? sc.name : d.name, cards, ownerUid: sc ? sc.ownerUid : null };
+      });
+      out.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+      appState.data.decks = out;
+    }
+    function attachSharedListeners() {
+      const need = new Set(cloud.ownDecksRaw.filter((d) => d.shareId).map((d) => d.shareId));
+      need.forEach((id) => {
+        if (cloud.sharedUnsubs[id]) return;
+        cloud.sharedUnsubs[id] = onSnapshot(sharedDocRef(id), (snap) => {
+          if (snap.exists()) { const v = snap.data(); cloud.sharedContent[id] = { ...v, cards: normCards(v.cards || []) }; cloud.sharedSig[id] = JSON.stringify([v.name, cloud.sharedContent[id].cards]); }
+          else delete cloud.sharedContent[id];
+          composeDecks(); rerenderAfterRealtimeUpdate();
+        }, (err) => console.error('Paquet partagé :', err));
+      });
+      Object.keys(cloud.sharedUnsubs).forEach((id) => { if (!need.has(id)) { cloud.sharedUnsubs[id](); delete cloud.sharedUnsubs[id]; delete cloud.sharedContent[id]; } });
+    }
+    /** Contenu → document partagé ; progression (SRS) → document personnel */
+    async function persistSharedDeck(deck) {
+      if (!cloud.sharedContent[deck.shareId]) return;
+      try {
+        setSyncStatus('syncing');
+        const content = normCards(deck.cards), sig = JSON.stringify([deck.name, content]);
+        if (sig !== cloud.sharedSig[deck.shareId]) {
+          cloud.sharedSig[deck.shareId] = sig;
+          await setDoc(sharedDocRef(deck.shareId), { name: deck.name, cards: content, updatedAt: Date.now(), updatedBy: cloud.user.uid }, { merge: true });
+        }
+        const progress = {};
+        deck.cards.forEach((c) => { progress[c.id] = { status: c.status, step: c.step, interval: c.interval, ease: c.ease, reps: c.reps, lapses: c.lapses, due: c.due }; });
+        const { deckDoc } = getUserFirestoreRefs(cloud.user.uid);
+        await setDoc(deckDoc(deck.id), { id: deck.id, name: deck.name, shareId: deck.shareId, folderId: deck.folderId || null, progress, createdAt: deck.createdAt || Date.now(), updatedAt: Date.now(), cards: [] });
+        setSyncStatus('synced');
+      } catch (err) { console.error('Erreur paquet partagé :', err); setSyncStatus('error'); showToast('Erreur de synchronisation du paquet partagé (règles Firestore ?).', 'error'); }
+    }
+    const needAccount = () => {
+      if (cloud.user && !cloud.user.isAnonymous) return false;
+      showToast('Connectez-vous avec un compte pour utiliser le partage.', 'info'); openAuthModal('login'); return true;
+    };
+    async function enableSharing(deck) {
+      const id = Array.from(crypto.getRandomValues(new Uint8Array(16))).map((b) => b.toString(16).padStart(2, '0')).join('');
+      const content = normCards(deck.cards);
+      await setDoc(sharedDocRef(id), { id, ownerUid: cloud.user.uid, ownerName: appState.data.profile.name || cloud.user.displayName || '', name: deck.name, cards: content, memberUids: [cloud.user.uid], createdAt: Date.now(), updatedAt: Date.now() });
+      cloud.sharedContent[id] = { ownerUid: cloud.user.uid, name: deck.name, cards: content, memberUids: [cloud.user.uid] };
+      cloud.sharedSig[id] = JSON.stringify([deck.name, content]);
+      deck.shareId = id;
+      await persistSharedDeck(deck);
+    }
+    function openShareModal(deckId) {
+      const deck = getDeckById(deckId); if (!deck || needAccount()) return;
+      const body = () => {
+        if (!deck.shareId) return `<p class="text-sm text-light-muted dark:text-dark-muted leading-relaxed">Partagez ce paquet par lien : les personnes qui le rejoignent peuvent <strong>modifier les cartes</strong> et le <strong>réviser avec leur propre progression</strong>.</p>
+          <div class="mt-5 flex justify-end gap-2.5"><button type="button" data-close-modal class="${F_BTN}">Annuler</button><button id="sh-enable" type="button" class="${F_PRIMARY}">Activer le partage</button></div>`;
+        const sc = cloud.sharedContent[deck.shareId] || {}, link = location.origin + location.pathname + '?join=' + deck.shareId;
+        const n = (sc.memberUids || []).length;
+        return `<p class="text-sm text-light-muted dark:text-dark-muted">${n} membre${n > 1 ? 's' : ''} · ${sc.ownerUid === cloud.user.uid ? 'vous êtes le propriétaire' : 'paquet partagé avec vous'}</p>
+          <label class="block text-xs font-semibold uppercase tracking-wider text-light-muted dark:text-dark-muted mt-4 mb-1.5">Lien d’invitation</label>
+          <div class="flex gap-2"><input id="sh-link" readonly value="${escapeHtml(link)}" class="${F_INPUT} font-mono text-xs" /><button id="sh-copy" type="button" class="${F_PRIMARY} shrink-0">Copier</button></div>
+          <p class="text-xs text-light-muted dark:text-dark-muted mt-2">Toute personne connectée qui ouvre ce lien peut rejoindre le paquet.</p>
+          <div class="mt-5 flex justify-end"><button type="button" data-close-modal class="${F_BTN}">Fermer</button></div>`;
+      };
+      openModal(`<div class="p-6"><div class="flex items-center justify-between mb-3"><h3 class="text-lg font-semibold tracking-tight">Partager « ${escapeHtml(deck.name)} »</h3>
+        <button type="button" data-close-modal class="p-1.5 rounded-lg text-light-muted hover:bg-light-subtle dark:hover:bg-dark-subtle" aria-label="Fermer">✕</button></div><div id="sh-body">${body()}</div></div>`, 'max-w-md');
+      const bind = () => {
+        document.getElementById('sh-enable')?.addEventListener('click', async (e) => {
+          e.target.disabled = true; e.target.textContent = 'Activation…';
+          try { await enableSharing(deck); document.getElementById('sh-body').innerHTML = body(); bind(); renderApp(); }
+          catch (err) { console.error(err); showToast('Partage impossible : vérifiez les règles Firestore.', 'error'); closeModal(); }
+        });
+        document.getElementById('sh-copy')?.addEventListener('click', () => { if (copyTextToClipboard(document.getElementById('sh-link').value)) showToast('Lien copié.', 'success'); });
+      };
+      bind();
+    }
+    async function joinSharedDeck(id) {
+      if (needAccount()) return;
+      if (cloud.ownDecksRaw.some((d) => d.shareId === id)) { showToast('Ce paquet est déjà dans votre liste.', 'info'); return; }
+      try {
+        const ref = sharedDocRef(id), s = await getDoc(ref);
+        if (!s.exists()) throw new Error('introuvable');
+        await updateDoc(ref, { memberUids: arrayUnion(cloud.user.uid) });
+        const { deckDoc } = getUserFirestoreRefs(cloud.user.uid), did = generateId('deck');
+        await setDoc(deckDoc(did), { id: did, name: s.data().name, shareId: id, folderId: null, progress: {}, createdAt: Date.now(), updatedAt: Date.now(), cards: [] });
+        showToast(`Paquet « ${s.data().name} » ajouté.`, 'success');
+      } catch (err) { console.error(err); showToast('Lien invalide ou accès refusé.', 'error'); }
+    }
+    function handlePendingJoin() {
+      let id = null; try { id = sessionStorage.getItem('nojiflow_join'); sessionStorage.removeItem('nojiflow_join'); } catch (e) {}
+      if (!id || !cloud.user || cloud.user.isAnonymous) return;
+      openConfirmModal({ title: 'Rejoindre un paquet partagé ?', message: 'Vous pourrez le modifier et le réviser avec votre propre progression.', confirmLabel: 'Rejoindre', onConfirm: () => joinSharedDeck(id) });
+    }
+    function openJoinModal() {
+      if (needAccount()) return;
+      openModal(`<form id="join-form" class="p-6"><h3 class="text-lg font-semibold tracking-tight mb-1">Rejoindre un paquet partagé</h3>
+        <p class="text-xs text-light-muted dark:text-dark-muted mb-4">Collez le lien d’invitation reçu.</p>
+        <input id="join-input" required placeholder="https://…?join=…" class="${F_INPUT}" />
+        <div class="mt-6 flex justify-end gap-2.5"><button type="button" data-close-modal class="${F_BTN}">Annuler</button><button type="submit" class="${F_PRIMARY}">Rejoindre</button></div></form>`, 'max-w-md');
+      document.getElementById('join-form').onsubmit = (e) => {
+        e.preventDefault();
+        const id = joinIdFrom(document.getElementById('join-input').value);
+        if (!id) return showToast('Lien invalide.', 'error');
+        closeModal(); joinSharedDeck(id);
+      };
+    }
+
+    /* ---- Délégation des clics ---- */
+    document.addEventListener('click', (e) => {
+      const t = e.target;
+      if (t.closest('#header-streak-btn')) return openStreakModal();
+      if (t.closest('#dd-profile')) { toggleAccountDropdown(false); return openProfileModal(); }
+      if (t.closest('#dd-join')) { toggleAccountDropdown(false); return openJoinModal(); }
+      const sh = t.closest('[data-share-deck]'); if (sh) return openShareModal(sh.dataset.shareDeck);
+      if (t.closest('[data-folder-new]')) return openFolderModal(null);
+      const fa = t.closest('[data-folder-action]');
+      if (fa) {
+        e.preventDefault(); e.stopPropagation();
+        const f = appState.data.folders.find((x) => x.id === fa.dataset.folderId); if (!f) return;
+        if (fa.dataset.folderAction === 'rename') openFolderModal(f);
+        else if (fa.dataset.folderAction === 'add-deck') { appState.pendingFolderId = f.id; openDeckFormModal(); appState.modalCleanup = () => { appState.pendingFolderId = null; }; }
+        else openConfirmModal({ title: `Supprimer le dossier « ${f.name} » ?`, message: 'Les paquets qu’il contient ne sont pas supprimés : ils repassent « sans dossier ».', confirmLabel: 'Supprimer', danger: true,
+          onConfirm: () => { appState.data.decks.filter((d) => d.folderId === f.id).forEach((d) => { d.folderId = null; persistDeck(d); }); appState.data.folders = appState.data.folders.filter((x) => x.id !== f.id); persistProfile(); renderApp(); } });
+      }
+    }, true);
+
     /** Crée une nouvelle flashcard avec état SRS initialisé */
     function createCardObject(front, back, media) {
       return {
@@ -1108,49 +1419,51 @@
     }
 
     /** Vérifie le changement de jour pour réinitialiser reviewedToday et vérifier le streak */
+    function computeStreak(days) {
+      const s = new Set(days || []);
+      const d = new Date();
+      if (!s.has(getLocalDateKey(d))) { d.setDate(d.getDate() - 1); if (!s.has(getLocalDateKey(d))) return 0; }
+      let n = 0;
+      while (s.has(getLocalDateKey(d))) { n++; d.setDate(d.getDate() - 1); }
+      return n;
+    }
+    function bestStreak(days) {
+      const a = [...new Set(days || [])].sort();
+      let best = 0, run = 0, prev = null;
+      for (const k of a) {
+        const t = new Date(k + 'T12:00:00').getTime();
+        run = prev !== null && Math.round((t - prev) / DAY_MS) === 1 ? run + 1 : 1;
+        prev = t; best = Math.max(best, run);
+      }
+      return best;
+    }
     function normalizeDailyStats(stats) {
       if (!stats) return;
       const today = getLocalDateKey();
-      if (!stats.lastReviewDate) {
-        stats.reviewedToday = 0;
-        stats.streak = 0;
-        return;
+      if (!Array.isArray(stats.activeDays)) {
+        stats.activeDays = [];
+        if (stats.streak > 0 && stats.lastReviewDate) {
+          const d = new Date(stats.lastReviewDate + 'T12:00:00');
+          for (let i = 0; i < stats.streak; i++) { stats.activeDays.push(getLocalDateKey(d)); d.setDate(d.getDate() - 1); }
+        }
       }
-      if (stats.lastReviewDate === today) {
-        return;
-      }
-      const yesterday = new Date();
-      yesterday.setDate(yesterday.getDate() - 1);
-      const yesterdayKey = getLocalDateKey(yesterday);
-
-      stats.reviewedToday = 0;
-      if (stats.lastReviewDate !== yesterdayKey) {
-        stats.streak = 0;
-      }
+      if (stats.lastReviewDate !== today) stats.reviewedToday = 0;
+      stats.streak = computeStreak(stats.activeDays);
     }
 
     /** Enregistre une révision effectuée dans les statistiques quotidiennes */
     function recordReviewInStats() {
-      const stats = appState.data.stats;
+      const st = appState.data.stats;
       const today = getLocalDateKey();
-      normalizeDailyStats(stats);
-
-      if (stats.lastReviewDate !== today) {
-        const yesterday = new Date();
-        yesterday.setDate(yesterday.getDate() - 1);
-        const yesterdayKey = getLocalDateKey(yesterday);
-
-        if (stats.lastReviewDate === yesterdayKey) {
-          stats.streak = (stats.streak || 0) + 1;
-        } else {
-          stats.streak = 1;
-        }
-        stats.lastReviewDate = today;
-        stats.reviewedToday = 1;
-      } else {
-        stats.reviewedToday = (stats.reviewedToday || 0) + 1;
+      normalizeDailyStats(st);
+      st.lastReviewDate = today;
+      st.reviewedToday = (st.reviewedToday || 0) + 1;
+      const goal = (appState.data.profile && appState.data.profile.goal) || 1;
+      if (st.reviewedToday >= goal && !st.activeDays.includes(today)) {
+        st.activeDays.push(today);
+        if (st.activeDays.length > 800) st.activeDays = st.activeDays.slice(-800);
       }
-
+      st.streak = computeStreak(st.activeDays);
       updateHeaderStats();
       persistProfile();
     }
@@ -1184,6 +1497,8 @@
         cloud.unsubDecks();
         cloud.unsubDecks = null;
       }
+      Object.values(cloud.sharedUnsubs || {}).forEach((u) => u());
+      cloud.sharedUnsubs = {}; cloud.sharedContent = {}; cloud.sharedSig = {}; cloud.ownDecksRaw = [];
       cloud.initialDecksLoaded = false;
     }
 
@@ -1195,6 +1510,7 @@
         syncGuestBackupFromState();
         return;
       }
+      if (deck.shareId) return persistSharedDeck(deck);
 
       try {
         setSyncStatus('syncing');
@@ -1202,6 +1518,7 @@
         await setDoc(deckDoc(deck.id), {
           id: deck.id,
           name: deck.name,
+          folderId: deck.folderId || null,
           createdAt: deck.createdAt || Date.now(),
           updatedAt: deck.updatedAt,
           cards: Array.isArray(deck.cards) ? deck.cards : [],
@@ -1235,7 +1552,7 @@
 
     /** Sauvegarde le profil (stats SRS quotidiennes & thème) dans Firestore */
     async function persistProfile() {
-      if (!cloud.db || !cloud.user) return;
+      if (!cloud.db || !cloud.user) { saveLocalPrefs(); return; }
 
       try {
         setSyncStatus('syncing');
@@ -1244,6 +1561,8 @@
           profileDoc,
           {
             stats: appState.data.stats,
+            profile: appState.data.profile,
+            folders: appState.data.folders,
             theme: getCurrentTheme(),
             initialized: true,
             updatedAt: Date.now(),
@@ -1417,7 +1736,7 @@
       try {
         const profileSnap = await getDoc(profileDoc);
         if (!profileSnap.exists()) {
-          const initialStats = { reviewedToday: 0, lastReviewDate: null, streak: 0 };
+          const initialStats = { reviewedToday: 0, lastReviewDate: null, streak: 0, activeDays: [] };
           await setDoc(profileDoc, {
             stats: initialStats,
             theme: getCurrentTheme(),
@@ -1439,10 +1758,16 @@
                   reviewedToday: data.stats.reviewedToday || 0,
                   lastReviewDate: data.stats.lastReviewDate || null,
                   streak: data.stats.streak || 0,
+                  activeDays: Array.isArray(data.stats.activeDays) ? data.stats.activeDays : undefined,
                 };
                 normalizeDailyStats(appState.data.stats);
                 updateHeaderStats();
               }
+              const fJson = JSON.stringify(appState.data.folders);
+              appState.data.folders = Array.isArray(data.folders) ? data.folders : [];
+              appState.data.profile = { name: '', emoji: '🙂', color: '#7c3aed', bio: '', goal: 1, ...(data.profile || {}) };
+              updateHeaderAccountUI();
+              if (fJson !== JSON.stringify(appState.data.folders)) rerenderAfterRealtimeUpdate();
               if (data.theme === 'dark' || data.theme === 'light') {
                 if (getCurrentTheme() !== data.theme) {
                   applyTheme(data.theme);
@@ -1467,16 +1792,22 @@
                 createdAt: val.createdAt || 0,
                 updatedAt: val.updatedAt || 0,
                 cards: Array.isArray(val.cards) ? val.cards : [],
+                folderId: val.folderId || null,
+                shareId: val.shareId || null,
+                progress: val.progress || null,
               };
             });
 
             loadedDecks.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-            appState.data.decks = loadedDecks;
+            cloud.ownDecksRaw = loadedDecks;
+            composeDecks();
+            attachSharedListeners();
             appState.ready = true;
             setSyncStatus('synced');
 
             if (!cloud.initialDecksLoaded) {
               cloud.initialDecksLoaded = true;
+              setTimeout(handlePendingJoin, 400);
               const localDecks = collectLocalDecksForMigration();
               if (localDecks.length > 0 && cloud.migrationPromptedForUid !== user.uid) {
                 cloud.migrationPromptedForUid = user.uid;
@@ -1522,7 +1853,9 @@
         appState.data.decks = [createDemoDeck()];
       }
 
-      appState.data.stats = { reviewedToday: 0, lastReviewDate: null, streak: 0 };
+      appState.data.stats = { reviewedToday: 0, lastReviewDate: null, streak: 0, activeDays: [] };
+      loadLocalPrefs();
+      if (sessionStorage.getItem('nojiflow_join')) setTimeout(() => { showToast('Connectez-vous pour rejoindre le paquet partagé.', 'info'); openAuthModal('login'); }, 700);
       appState.view = 'dashboard';
       appState.study = null;
       appState.ready = true;
@@ -1630,6 +1963,13 @@
         label.textContent = 'Connexion';
       }
 
+      const P = appState.data.profile || {};
+      const av = document.getElementById('header-avatar');
+      if (av) {
+        if (cloud.user && !cloud.user.isAnonymous) { av.className = 'inline-flex w-5 h-5 rounded-full items-center justify-center text-[11px] shrink-0'; av.style.background = (P.color || '#7c3aed') + '33'; av.textContent = P.emoji || '🙂'; }
+        else av.className = 'hidden';
+      }
+      if (cloud.user && P.name) label.textContent = P.name;
       if (cloud.dropdownOpen) {
         renderAccountDropdown();
       }
@@ -1700,6 +2040,10 @@
             <div class="text-[11px] font-mono text-light-muted dark:text-dark-muted break-all select-all">${escapeHtml(cloud.user.uid)}</div>
           </div>
 
+          <div class="flex gap-2">
+            <button id="dd-profile" type="button" class="flex-1 py-2 px-3 rounded-xl text-xs font-semibold border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle">Mon profil</button>
+            <button id="dd-join" type="button" class="flex-1 py-2 px-3 rounded-xl text-xs font-semibold border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle">Rejoindre un paquet</button>
+          </div>
           <div class="pt-1 border-t border-light-border/70 dark:border-dark-border/70 space-y-1.5">
             ${
               !hasEmailAccount
@@ -2564,8 +2908,10 @@
             createdAt: Date.now(),
             updatedAt: Date.now(),
             cards: [],
+          folderId: appState.pendingFolderId || null,
           };
           appState.data.decks.push(newDeck);
+          appState.pendingFolderId = null;
           closeModal();
           renderApp();
           await persistDeck(newDeck);
@@ -3252,32 +3598,20 @@ Merci;Thank you
       session.waitingCardId = null;
       session.waitingUntil = null;
 
-      // 1. Cartes en cours prêtes immédiatement
-      const readyLearning = deck.cards
-        .filter((c) => (c.status === 'learning' || c.status === 'relearning') && c.due <= now)
-        .sort((a, b) => a.due - b.due);
-
-      if (readyLearning.length > 0) {
-        session.currentCardId = pickRandom(readyLearning, session.currentCardId).id;
-        session.completed = false;
-        return;
-      }
-
-      // 2. Cartes en révision dues aujourd'hui
-      const dueReviews = deck.cards
-        .filter((c) => c.status === 'review' && c.due <= endToday)
-        .sort((a, b) => a.due - b.due);
-
-      if (dueReviews.length > 0) {
-        session.currentCardId = pickRandom(dueReviews, session.currentCardId).id;
-        session.completed = false;
-        return;
-      }
-
-      // 3. Nouvelles cartes
-      const newCards = deck.cards.filter((c) => c.status === 'new');
-      if (newCards.length > 0) {
-        session.currentCardId = pickRandom(newCards, session.currentCardId).id;
+      // 1-3. Tirage pondéré : en cours (4), révisions dues (2 + retard, max 5), nouvelles (1)
+      const pool = deck.cards.filter(
+        (c) =>
+          ((c.status === 'learning' || c.status === 'relearning') && c.due <= now) ||
+          (c.status === 'review' && c.due <= endToday) ||
+          c.status === 'new'
+      );
+      if (pool.length > 0) {
+        const weight = (c) => {
+          if (c.status === 'learning' || c.status === 'relearning') return 4;
+          if (c.status === 'review') return 2 + Math.min(3, Math.max(0, (now - c.due) / DAY_MS));
+          return 1;
+        };
+        session.currentCardId = drawWeighted(pool, weight, session).id;
         session.completed = false;
         return;
       }
@@ -3339,7 +3673,8 @@ Merci;Thank you
       if (session.mode === 'free') {
         session.freeQueue.shift();
         if (rating === 'again') {
-          session.freeQueue.push(card.id);
+          const q = session.freeQueue, min = Math.min(3, q.length);
+          q.splice(min + Math.floor(secureRandom() * (q.length - min + 1)), 0, card.id);
         }
         session.isFlipped = false;
         if (session.freeQueue.length === 0) {
@@ -3378,6 +3713,10 @@ Merci;Thank you
       const streakEl = document.getElementById('header-streak');
       if (reviewedEl) reviewedEl.textContent = String(appState.data.stats.reviewedToday || 0);
       if (streakEl) streakEl.textContent = String(appState.data.stats.streak || 0);
+      const lit = (appState.data.stats.activeDays || []).includes(getLocalDateKey());
+      const fl = document.getElementById('header-flame');
+      if (fl) { fl.setAttribute('fill', lit ? 'currentColor' : 'none'); fl.style.color = lit ? '#f97316' : '#a3a3a3'; }
+      if (streakEl) streakEl.style.color = lit ? '' : '#a3a3a3';
     }
 
     function renderApp() {
@@ -3461,6 +3800,7 @@ Merci;Thank you
                 <svg class="w-4 h-4 text-light-muted dark:text-dark-accentSoft" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="3"></rect><line x1="12" y1="8" x2="12" y2="16"></line><line x1="8" y1="12" x2="16" y2="12"></line></svg>
                 Nouvelle carte
               </button>
+              <button type="button" data-folder-new class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-sm font-medium bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle transition-colors">Nouveau dossier</button>
               <button
                 id="dash-create-deck-btn"
                 type="button"
@@ -3506,8 +3846,8 @@ Merci;Thank you
             </div>
           `
               : `
-            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-              ${decks.map((deck) => renderDeckCardHTML(deck, now)).join('')}
+            <div>
+              ${renderFolderSections(decks, now)}
             </div>
           `
           }
@@ -3551,7 +3891,7 @@ Merci;Thank you
               confirmLabel: 'Supprimer',
               danger: true,
               onConfirm: async () => {
-                deck.cards.forEach(delCardMedia);
+                if (!deck.shareId) deck.cards.forEach(delCardMedia);
                 appState.data.decks = appState.data.decks.filter((d) => d.id !== deckId);
                 renderApp();
                 await removeDeckPersistence(deckId);
@@ -3573,7 +3913,7 @@ Merci;Thank you
             <div class="flex items-start justify-between gap-2">
               <h2 class="font-semibold text-base sm:text-lg leading-snug tracking-tight break-words">
                 ${escapeHtml(deck.name)}
-              </h2>
+              ${deck.shareId ? '<span class="ml-1.5 align-middle text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-violet-50 text-violet-700 dark:bg-violet-500/15 dark:text-violet-300">Partagé</span>' : ''}</h2>
               <div class="flex items-center gap-0.5 shrink-0">
                 <button
                   type="button"
@@ -3725,6 +4065,16 @@ Merci;Thank you
               <p class="text-sm text-light-muted dark:text-dark-muted mt-1">
                 ${deck.cards.length} carte${deck.cards.length > 1 ? 's' : ''} · ${counts.totalDue} due${counts.totalDue > 1 ? 's' : ''} aujourd’hui
               </p>
+              <div class="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                <label class="inline-flex items-center gap-1.5 text-light-muted dark:text-dark-muted">Dossier
+                  <select id="manage-folder-select" data-deck="${deck.id}" class="px-2 py-1 rounded-lg bg-light-bg dark:bg-dark-bg border border-light-border dark:border-dark-border text-light-text dark:text-dark-text">
+                    <option value="">Aucun</option>
+                    ${(appState.data.folders || []).map((f) => `<option value="${escapeHtml(f.id)}" ${deck.folderId === f.id ? 'selected' : ''}>${escapeHtml(f.name)}</option>`).join('')}
+                    <option value="__new__">+ Nouveau dossier…</option>
+                  </select>
+                </label>
+                ${deck.shareId ? '<span class="px-2 py-0.5 rounded-full font-semibold bg-violet-50 text-violet-700 dark:bg-violet-500/15 dark:text-violet-300">Partagé</span>' : ''}
+              </div>
             </div>
 
             <div class="flex flex-wrap items-center gap-2">
@@ -3736,7 +4086,8 @@ Merci;Thank you
                 ${counts.totalDue > 0 ? `Étudier (${counts.totalDue})` : 'Révision libre'}
               </button>
               <button type="button" data-ai-gen="${deck.id}" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-sm font-medium bg-violet-50 dark:bg-violet-500/15 text-violet-700 dark:text-violet-300 border border-violet-200/80 dark:border-violet-500/30 hover:opacity-90 transition-opacity" title="Générer des cartes depuis vos fichiers">Générer avec l’IA</button>
-                <button id="manage-random-btn" type="button" class="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-sm font-medium bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle transition-colors" title="Toutes les cartes du paquet, dans un ordre aléatoire">Aléatoire</button>
+                <button type="button" data-share-deck="${deck.id}" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-sm font-medium bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle transition-colors">Partager</button>
+              <button id="manage-random-btn" type="button" class="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-sm font-medium bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle transition-colors" title="Toutes les cartes du paquet, dans un ordre aléatoire">Aléatoire</button>
               <button id="manage-import-btn" type="button" class="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-sm font-medium bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle transition-colors">
                 Importer CSV
               </button>
@@ -3883,7 +4234,7 @@ Merci;Thank you
               confirmLabel: 'Supprimer',
               danger: true,
               onConfirm: async () => {
-                delCardMedia(card);
+                if (!deck.shareId) delCardMedia(card);
                 deck.cards = deck.cards.filter((c) => c.id !== cardId);
                 renderApp();
                 await persistDeck(deck);
@@ -4318,7 +4669,7 @@ Merci;Thank you
     function exitStudySession() {
       clearWaitingTimer();
       appState.study = null;
-      appState.view = 'dashboard';
+      appState.view = appState.activeDeckId && getDeckById(appState.activeDeckId) ? 'manage' : 'dashboard';
       renderApp();
     }
 
@@ -4425,6 +4776,7 @@ Merci;Thank you
        14. INITIALISATION AU CHARGEMENT
     ===================================================================== */
     async function init() {
+      loadLocalPrefs();
       setupGlobalListeners();
       try { await openMediaDb(); } catch (e) { console.warn('IndexedDB indisponible', e); }
       initFirebaseAndAuth();

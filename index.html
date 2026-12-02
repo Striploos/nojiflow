@@ -4071,144 +4071,188 @@ Merci;Thank you"
     /* -------------------------------------------------------------------
        VUE 2 : GÉRER LES CARTES D'UN PAQUET
     ------------------------------------------------------------------- */
+    /** Intervalle (en jours) à partir duquel une carte est considérée comme maîtrisée */
+    const MASTERED_DAYS = 21;
+
+    /** Catégorie d'affichage d'une carte : chaque carte appartient à une seule catégorie */
+    function cardCategory(card) {
+      if (card.frozen) return 'frozen';
+      if (card.status === 'new') return 'new';
+      if (card.status === 'review' && card.interval >= MASTERED_DAYS) return 'mastered';
+      return 'learning';
+    }
+
+    const CATEGORY_STYLE = {
+      mastered: { bar: 'bg-lime-500', text: 'text-lime-600 dark:text-lime-400', label: 'Maîtrisées' },
+      learning: { bar: 'bg-sky-500', text: 'text-sky-600 dark:text-sky-400', label: 'En cours' },
+      new: { bar: 'bg-neutral-300 dark:bg-neutral-700', text: 'text-light-muted dark:text-dark-muted', label: 'À étudier' },
+      frozen: { bar: 'bg-rose-400', text: 'text-rose-500 dark:text-rose-400', label: 'Gelées' },
+    };
+
+    const svgIcon = (path, cls = 'w-5 h-5') => `<svg class="${cls} shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
+    const ICON_DOTS = '<circle cx="12" cy="5" r="1.2"></circle><circle cx="12" cy="12" r="1.2"></circle><circle cx="12" cy="19" r="1.2"></circle>';
+    const ICON_CLOCK = '<circle cx="12" cy="12" r="9"></circle><polyline points="12 7 12 12 15.5 12"></polyline>';
+    const ICON_NEW = '<rect x="5" y="3" width="14" height="18" rx="3"></rect><path d="M12 9v6M9 12h6"></path>';
+    const ICON_CAP = '<path d="M2 9l10-5 10 5-10 5z"></path><path d="M6 11.5V16c3.5 3 8.5 3 12 0v-4.5"></path>';
+
     function renderManageView(container, deck) {
       const now = Date.now();
       const endToday = getEndOfLocalDay(now);
+      if (appState.manageDeckId !== deck.id) {
+        appState.manageDeckId = deck.id;
+        appState.manageSearch = '';
+        appState.manageSearchOpen = false;
+        appState.manageFiltersOpen = false;
+        appState.manageMenuOpen = false;
+        appState.openMore = new Set();
+      }
       const q = (appState.manageSearch || '').trim().toLowerCase();
       const filter = appState.manageFilter || 'all';
+      const sort = appState.manageSort || 'recent';
 
       const filteredCards = deck.cards.filter((card) => {
-        const matchesQuery =
-          !q || card.front.toLowerCase().includes(q) || card.back.toLowerCase().includes(q);
-        if (!matchesQuery) return false;
-
+        if (q && !card.front.toLowerCase().includes(q) && !card.back.toLowerCase().includes(q)) return false;
+        if (filter === 'all') return true;
         if (filter === 'priority') return Boolean(card.priority);
-        if (filter === 'frozen') return Boolean(card.frozen);
-        if (card.frozen) return filter === 'all';
-        if (filter === 'new') return card.status === 'new';
-        if (filter === 'learning') return card.status === 'learning' || card.status === 'relearning';
-        if (filter === 'due') return card.status === 'review' && card.due <= endToday;
-        if (filter === 'mastered') return card.status === 'review' && card.due > endToday;
-        return true;
+        if (filter === 'due') return !card.frozen && card.status === 'review' && card.due <= endToday;
+        return cardCategory(card) === filter;
+      });
+
+      // À date de création égale (import CSV), la dernière carte ajoutée reste la plus récente
+      const position = new Map(deck.cards.map((c, i) => [c.id, i]));
+      const byRecent = (a, b) => (b.createdAt || 0) - (a.createdAt || 0) || position.get(b.id) - position.get(a.id);
+      filteredCards.sort((a, b) => {
+        if (sort === 'oldest') return -byRecent(a, b);
+        if (sort === 'due') return Number(Boolean(a.frozen)) - Number(Boolean(b.frozen)) || (a.due || 0) - (b.due || 0);
+        return byRecent(a, b);
       });
 
       const counts = getDeckCounts(deck, now);
+      const cat = { mastered: 0, learning: 0, new: 0, frozen: 0 };
+      deck.cards.forEach((c) => cat[cardCategory(c)]++);
 
+      const sortLabels = { recent: 'Le plus récent', oldest: 'Le plus ancien', due: 'Prochaine révision' };
       const filterPills = [
         { id: 'all', label: `Toutes (${deck.cards.length})` },
-        { id: 'new', label: `Nouvelles (${counts.newCount})` },
-        { id: 'learning', label: `En cours (${counts.learningCount})` },
+        { id: 'new', label: `À étudier (${cat.new})` },
+        { id: 'learning', label: `En cours (${cat.learning})` },
+        { id: 'mastered', label: `Maîtrisées (${cat.mastered})` },
         { id: 'due', label: `À réviser (${counts.reviewDueCount})` },
-        { id: 'mastered', label: `Planifiées (${deck.cards.length - counts.frozenCount - counts.totalDue})` },
         { id: 'priority', label: `Prioritaires (${counts.priorityCount})` },
-        { id: 'frozen', label: `Gelées (${counts.frozenCount})` },
+        { id: 'frozen', label: `Gelées (${cat.frozen})` },
       ];
 
-      container.innerHTML = `
-        <div class="animate-fade-slide">
-          <button id="manage-back-btn" type="button" class="inline-flex items-center gap-1.5 text-sm font-medium text-light-muted dark:text-dark-muted hover:text-light-text dark:hover:text-dark-text mb-4 transition-colors">
-            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"></polyline></svg>
-            Retour aux paquets
-          </button>
+      const iconBtn = 'w-11 h-11 rounded-full flex items-center justify-center hover:bg-light-subtle dark:hover:bg-dark-subtle transition-colors';
+      const chip = 'h-10 px-4 rounded-full text-sm font-medium bg-light-subtle dark:bg-dark-subtle hover:opacity-80 transition-opacity';
+      const item = 'w-full text-left px-3 py-2.5 rounded-xl text-sm font-medium hover:bg-light-subtle dark:hover:bg-dark-subtle';
+      const stat = (key, icon) => `
+        <div class="flex flex-col items-center gap-1">
+          <div class="flex items-center gap-2 text-xl font-semibold tabular-nums"><span class="${CATEGORY_STYLE[key].text}">${svgIcon(icon)}</span>${cat[key]}</div>
+          <div class="text-sm">${CATEGORY_STYLE[key].label}</div>
+        </div>`;
 
-          <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-6 border-b border-light-border dark:border-dark-border">
-            <div>
-              <div class="flex items-center gap-2.5 flex-wrap">
-                <h1 class="text-2xl sm:text-3xl font-bold tracking-tight">${escapeHtml(deck.name)}</h1>
-                <button id="manage-rename-deck-btn" type="button" class="p-1.5 rounded-lg text-light-muted hover:text-light-text dark:hover:text-dark-text hover:bg-light-subtle dark:hover:bg-dark-subtle transition-colors" title="Renommer le paquet">
-                  <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>
-                </button>
-              </div>
-              <p class="text-sm text-light-muted dark:text-dark-muted mt-1">
-                ${deck.cards.length} carte${deck.cards.length > 1 ? 's' : ''} · ${counts.totalDue} due${counts.totalDue > 1 ? 's' : ''} aujourd’hui
-              </p>
-              <div class="mt-2 flex flex-wrap items-center gap-2 text-xs">
-                <label class="inline-flex items-center gap-1.5 text-light-muted dark:text-dark-muted">Dossier
-                  <select id="manage-folder-select" data-deck="${deck.id}" class="px-2 py-1 rounded-lg bg-light-bg dark:bg-dark-bg border border-light-border dark:border-dark-border text-light-text dark:text-dark-text">
+      container.innerHTML = `
+        <div class="max-w-2xl mx-auto pb-24">
+          <div class="flex items-center justify-between -mx-2 mb-3">
+            <button id="manage-back-btn" type="button" class="${iconBtn}" aria-label="Retour aux paquets">${svgIcon('<path d="M19 12H5M11 18l-6-6 6-6"></path>', 'w-6 h-6')}</button>
+            <div class="relative flex items-center">
+              <button id="manage-search-toggle" type="button" class="${iconBtn}" aria-label="Rechercher">${svgIcon('<circle cx="11" cy="11" r="7"></circle><path d="M21 21l-4.5-4.5"></path>', 'w-6 h-6')}</button>
+              <button type="button" data-share-deck="${deck.id}" class="${iconBtn}" aria-label="Partager">${svgIcon('<path d="M12 15V3M8 7l4-4 4 4M7 11H5v10h14V11h-2"></path>', 'w-6 h-6')}</button>
+              <button id="manage-menu-toggle" type="button" class="${iconBtn}" aria-label="Options du paquet">${svgIcon(ICON_DOTS, 'w-6 h-6')}</button>
+              <div id="manage-menu" class="${appState.manageMenuOpen ? '' : 'hidden'} absolute right-0 top-full mt-1 w-60 z-20 p-2 rounded-2xl bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border shadow-2xl">
+                <button id="manage-rename-deck-btn" type="button" class="${item}">Renommer le paquet</button>
+                <button type="button" data-ai-gen="${deck.id}" class="${item}">Générer avec l’IA</button>
+                <button id="manage-random-btn" type="button" class="${item}">Révision aléatoire</button>
+                <button id="manage-import-btn" type="button" class="${item}">Importer CSV</button>
+                <button id="manage-export-btn" type="button" class="${item}">Exporter CSV</button>
+                ${deck.cards.length ? `<button id="manage-reset-deck-btn" type="button" class="${item} text-rose-600 dark:text-rose-400">Réinitialiser la progression</button>` : ''}
+                <label class="block px-3 pt-2 pb-1 text-xs text-light-muted dark:text-dark-muted border-t border-light-border dark:border-dark-border">Dossier
+                  <select id="manage-folder-select" data-deck="${deck.id}" class="mt-1 w-full px-2 py-2 rounded-lg text-sm bg-light-bg dark:bg-dark-bg border border-light-border dark:border-dark-border text-light-text dark:text-dark-text">
                     <option value="">Aucun</option>
                     ${(appState.data.folders || []).map((f) => `<option value="${escapeHtml(f.id)}" ${deck.folderId === f.id ? 'selected' : ''}>${escapeHtml(f.name)}</option>`).join('')}
                     <option value="__new__">+ Nouveau dossier…</option>
                   </select>
                 </label>
-                ${deck.shareId ? '<span class="text-light-muted dark:text-dark-muted">Paquet partagé</span>' : ''}
               </div>
-            </div>
-
-            <div class="flex flex-wrap items-center gap-2">
-              <button id="manage-add-card-btn" type="button" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-white bg-light-accent hover:bg-light-accentHover dark:bg-dark-accent dark:hover:bg-dark-accentHover transition-colors">
-                <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-                Ajouter une carte
-              </button>
-              <button id="manage-study-btn" type="button" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-sm font-medium bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle transition-colors">
-                ${counts.totalDue > 0 ? `Étudier (${counts.totalDue})` : 'Révision libre'}
-              </button>
-              <button type="button" data-ai-gen="${deck.id}" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-sm font-medium bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle transition-colors" title="Générer des cartes depuis vos fichiers">Générer avec l’IA</button>
-                <button type="button" data-share-deck="${deck.id}" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-sm font-medium bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle transition-colors">Partager</button>
-              <button id="manage-random-btn" type="button" class="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-sm font-medium bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle transition-colors" title="Toutes les cartes du paquet, dans un ordre aléatoire">Aléatoire</button>
-              <button id="manage-import-btn" type="button" class="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-sm font-medium bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle transition-colors">
-                Importer CSV
-              </button>
-              <button id="manage-export-btn" type="button" class="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-sm font-medium bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border hover:bg-light-subtle dark:hover:bg-dark-subtle transition-colors">
-                Exporter CSV
-              </button>
-              ${
-                deck.cards.length > 0
-                  ? `
-                <button id="manage-reset-deck-btn" type="button" class="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-sm font-medium text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-500/10 border border-amber-200/80 dark:border-amber-500/25 hover:opacity-90 transition-opacity" title="Réinitialiser la progression de toutes les cartes">
-                  Réinitialiser
-                </button>
-              `
-                  : ''
-              }
             </div>
           </div>
 
-          <div class="mt-6 flex flex-col md:flex-row md:items-center justify-between gap-3">
-            <div class="relative flex-1 max-w-md">
-              <svg class="w-4 h-4 text-light-muted dark:text-dark-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
-              <input
-                id="manage-search-input"
-                type="search"
-                value="${escapeHtml(appState.manageSearch)}"
-                placeholder="Rechercher une question ou une réponse..."
-                class="w-full pl-10 pr-4 py-2.5 rounded-xl bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border text-sm focus:outline-none focus:ring-2 focus:ring-light-accent/25 dark:focus:ring-dark-accent/50"
-              />
-            </div>
+          <input id="manage-search-input" type="search" value="${escapeHtml(appState.manageSearch)}" placeholder="Rechercher une question ou une réponse..."
+            class="${appState.manageSearchOpen || q ? '' : 'hidden'} w-full mb-4 px-4 py-2.5 rounded-xl bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border text-sm focus:outline-none focus:ring-2 focus:ring-light-accent/25 dark:focus:ring-dark-accent/50" />
 
-            <div class="flex items-center gap-5 overflow-x-auto border-b border-light-border dark:border-dark-border" role="tablist" style="scrollbar-width:none">
-              ${filterPills
-                .map(
-                  (p) => `
-                <button type="button" role="tab" aria-selected="${filter === p.id}" data-manage-filter="${p.id}"
-                  class="shrink-0 whitespace-nowrap h-11 text-sm font-medium border-b-2 -mb-px transition-colors ${
-                    filter === p.id
-                      ? 'border-light-text text-light-text dark:border-dark-text dark:text-dark-text'
-                      : 'border-transparent text-light-muted dark:text-dark-muted hover:text-light-text dark:hover:text-dark-text'
-                  }">${p.label}</button>`
-                )
-                .join('')}
+          <h1 class="text-2xl sm:text-3xl font-bold tracking-tight break-words">${escapeHtml(deck.name)}</h1>
+          <p class="text-sm mt-1">Algorithme d’apprentissage : <span class="text-sky-600 dark:text-sky-400">Répétition espacée</span>${deck.shareId ? ' · Paquet partagé' : ''}</p>
+
+          <section class="mt-5 rounded-[2rem] bg-light-card dark:bg-dark-card border border-light-border dark:border-dark-border shadow-card dark:shadow-card-dark p-5 text-center">
+            <div class="text-6xl font-bold tabular-nums mt-3">${counts.totalDue}</div>
+            <div class="mt-2">carte${counts.totalDue > 1 ? 's' : ''} pour aujourd’hui</div>
+            <div class="grid grid-cols-3 divide-x divide-light-border dark:divide-dark-border my-6">
+              ${stat('new', ICON_NEW)}${stat('learning', ICON_CLOCK)}${stat('mastered', ICON_CAP)}
             </div>
+            <button id="manage-study-btn" type="button" class="w-full py-5 rounded-2xl text-lg font-semibold text-white bg-light-accent hover:bg-light-accentHover dark:bg-dark-accent dark:hover:bg-dark-accentHover transition-colors">
+              ${counts.totalDue > 0 || !deck.cards.length ? 'Étudier des cartes' : 'Révision libre'}
+            </button>
+          </section>
+
+          <h2 class="mt-8 text-xl font-bold">Cartes du paquet (${deck.cards.length})</h2>
+          <div class="mt-4 flex gap-1 h-4" aria-hidden="true">
+            ${deck.cards.length
+              ? Object.keys(cat).filter((k) => cat[k]).map((k) => `<div class="rounded-full min-w-[1rem] ${CATEGORY_STYLE[k].bar}" style="flex:${cat[k]} 1 0%"></div>`).join('')
+              : `<div class="flex-1 rounded-full ${CATEGORY_STYLE.new.bar}"></div>`}
+          </div>
+          <div class="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-sm">
+            ${Object.keys(cat).map((k) => `<span class="inline-flex items-center gap-1.5"><span class="w-3.5 h-3.5 rounded ${CATEGORY_STYLE[k].bar}"></span><strong>${cat[k]}</strong> ${CATEGORY_STYLE[k].label}</span>`).join('')}
           </div>
 
-          <div class="mt-2">
-            ${
-              filteredCards.length === 0
-                ? `
-              <div class="rounded-2xl border border-dashed border-light-border dark:border-dark-border bg-light-card/50 dark:bg-dark-card/50 p-10 text-center">
-                <p class="text-sm text-light-muted dark:text-dark-muted">
-                  ${
-                    deck.cards.length === 0
-                      ? 'Ce paquet est encore vide. Ajoutez votre première flashcard ou importez un CSV.'
-                      : 'Aucune carte ne correspond à votre recherche.'
-                  }
-                </p>
-              </div>
-            `
-                : filteredCards.map((card) => renderManageCardRowHTML(card, now)).join('')
-            }
+          <div class="mt-6 flex items-center justify-between gap-3">
+            <label class="inline-flex items-center gap-2">${svgIcon('<path d="M8 20V4M4 8l4-4 4 4M16 4v16M12 16l4 4 4-4"></path>')}
+              <select id="manage-sort-select" class="${chip} border-0 cursor-pointer text-light-text dark:text-dark-text" aria-label="Trier les cartes">
+                ${Object.entries(sortLabels).map(([k, l]) => `<option value="${k}" ${sort === k ? 'selected' : ''}>${l}</option>`).join('')}
+              </select>
+            </label>
+            <button id="manage-filters-toggle" type="button" class="${chip}">Filtres${filter !== 'all' ? ' · 1' : ''}</button>
+          </div>
+          <div id="manage-filters" class="${appState.manageFiltersOpen ? '' : 'hidden'} mt-3 flex flex-wrap gap-2">
+            ${filterPills.map((p) => `<button type="button" aria-pressed="${filter === p.id}" data-manage-filter="${p.id}" class="${chip} ${filter === p.id ? 'ring-2 ring-light-accent dark:ring-dark-accent' : ''}">${p.label}</button>`).join('')}
+          </div>
+
+          <div class="mt-4 space-y-3">
+            ${filteredCards.length
+              ? filteredCards.map((card) => renderManageCardRowHTML(card, now)).join('')
+              : `<div class="rounded-3xl border border-dashed border-light-border dark:border-dark-border p-10 text-center text-sm text-light-muted dark:text-dark-muted">${deck.cards.length ? 'Aucune carte ne correspond à votre recherche.' : 'Ce paquet est encore vide. Ajoutez votre première flashcard.'}</div>`}
           </div>
         </div>
+
+        <!-- Hors de tout conteneur animé : un transform casserait le positionnement fixe -->
+        <div class="fixed inset-x-0 z-20 flex justify-center pointer-events-none" style="bottom:calc(1.25rem + env(safe-area-inset-bottom))">
+          <button id="manage-add-card-btn" type="button" class="pointer-events-auto px-10 py-4 rounded-full text-base font-semibold shadow-2xl bg-light-accent text-white dark:bg-white dark:text-neutral-900 hover:opacity-90 transition-opacity">Ajouter des cartes</button>
+        </div>
       `;
+
+      const $ = (id) => document.getElementById(id);
+      const toggle = (key, id) => {
+        appState[key] = !appState[key];
+        $(id).classList.toggle('hidden', !appState[key]);
+      };
+      $('manage-menu-toggle').addEventListener('click', () => toggle('manageMenuOpen', 'manage-menu'));
+      $('manage-menu').addEventListener('click', (e) => {
+        if (e.target.closest('button')) toggle('manageMenuOpen', 'manage-menu');
+      });
+      $('manage-filters-toggle').addEventListener('click', () => toggle('manageFiltersOpen', 'manage-filters'));
+      $('manage-search-toggle').addEventListener('click', () => {
+        appState.manageSearchOpen = $('manage-search-input').classList.contains('hidden');
+        if (appState.manageSearchOpen) {
+          $('manage-search-input').classList.remove('hidden');
+          $('manage-search-input').focus();
+        } else {
+          appState.manageSearch = '';
+          renderManageView(container, deck);
+        }
+      });
+      $('manage-sort-select').addEventListener('change', (e) => {
+        appState.manageSort = e.target.value;
+        renderManageView(container, deck);
+      });
 
       document.getElementById('manage-back-btn')?.addEventListener('click', () => {
         appState.view = 'dashboard';
@@ -4265,17 +4309,16 @@ Merci;Thank you"
           if (!card) return;
 
           if (action === 'more') {
-            const panel = container.querySelector(`[data-reveal="${cardId}"]`);
-            const open = panel.classList.toggle('open');
-            btn.setAttribute('aria-expanded', String(open));
-            appState.openMore = appState.openMore || new Set();
-            if (open) appState.openMore.add(cardId); else appState.openMore.delete(cardId);
+            const open = !appState.openMore.has(cardId);
+            appState.openMore = new Set(open ? [cardId] : []);
+            container.querySelectorAll('[data-reveal]').forEach((p) => p.classList.toggle('open', open && p.dataset.reveal === cardId));
+            container.querySelectorAll('[data-card-action="more"]').forEach((b) => b.setAttribute('aria-expanded', String(open && b === btn)));
           } else if (action === 'priority' || action === 'freeze') {
             const key = action === 'priority' ? 'priority' : 'frozen';
             card[key] = !card[key];
+            appState.openMore.delete(cardId);
             renderApp();
             persistDeck(deck);
-            animateToggle(cardId, action, card[key]);
             showToast(
               key === 'priority'
                 ? (card.priority ? 'Cette carte est prioritaire et sera révisée avant les autres.' : 'La priorité de cette carte a été retirée.')
@@ -4315,61 +4358,46 @@ Merci;Thank you"
       });
     }
 
-    const ICON_STAR = '<path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.8-5.2 2.8 1-5.8-4.3-4.1 5.9-.9z"/>';
-    const ICON_SNOW = '<path d="M12 3v18M4.2 7.5l15.6 9M19.8 7.5l-15.6 9"/>';
-    function iconSwap(path, onExtra, on) {
-      const svg = (cls, extra, fill) => `<svg class="${cls} absolute inset-0 w-full h-full" viewBox="0 0 24 24" fill="${fill}" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}${extra}</svg>`;
-      return `<span class="icon-swap relative inline-block w-[18px] h-[18px] shrink-0" data-on="${on ? 'true' : 'false'}">${svg('i-off', '', 'none')}${svg('i-on', onExtra, onExtra ? 'none' : 'currentColor')}</span>`;
-    }
-    /** Rejoue la transition d'icône et la pulsation après un changement d'état */
-    function animateToggle(cardId, action, nowOn) {
-      const btn = document.querySelector(`[data-card-action="${action}"][data-card-id="${cardId}"]`);
-      const sw = btn && btn.querySelector('.icon-swap');
-      if (!sw) return;
-      sw.dataset.on = String(!nowOn);
-      void sw.offsetWidth;
-      requestAnimationFrame(() => {
-        sw.dataset.on = String(nowOn);
-        btn.classList.add('pulse-once');
-        setTimeout(() => btn.classList.remove('pulse-once'), 360);
-      });
-    }
-
     function renderManageCardRowHTML(card, now) {
-      const badge = formatNextDueBadge(card, now);
       const id = escapeHtml(card.id);
       const open = appState.openMore && appState.openMore.has(card.id);
-      const act = 'inline-flex items-center gap-2 h-11 px-3 rounded-xl text-sm font-medium transition-colors hover:bg-light-subtle dark:hover:bg-dark-subtle';
-      const info = [escapeHtml(badge.text)];
-      if (card.status !== 'new') info.push(`facilité ${Math.round((card.ease || 2.5) * 100)} %`);
-      if (card.priority) info.push('<span class="font-medium text-amber-700 dark:text-amber-300">prioritaire</span>');
-      if (card.frozen) info.push('<span class="font-medium text-sky-700 dark:text-sky-300">gelée</span>');
+      const category = cardCategory(card);
+      const badge = formatNextDueBadge(card, now);
+
+      let status = { text: badge.text, cls: CATEGORY_STYLE[category].text, icon: ICON_CLOCK };
+      if (category === 'frozen') status.text = 'Gelée';
+      else if (category === 'new') Object.assign(status, { text: 'À étudier', icon: ICON_NEW });
+      else {
+        if (card.due <= getEndOfLocalDay(now)) status.text = 'Aujourd’hui';
+        if (category === 'mastered') status.icon = ICON_CAP;
+      }
+
+      const item = 'w-full flex items-center gap-2 text-left px-3 py-2.5 rounded-xl text-sm font-medium hover:bg-light-subtle dark:hover:bg-dark-subtle';
 
       return `
-        <article class="py-5 border-b border-light-border dark:border-dark-border ${card.frozen ? 'opacity-60' : ''}">
-          <div class="text-base font-medium leading-relaxed break-words" aria-label="Recto">${renderCardContent(card.front)}${mediaHTML(cardMedia(card, 'front'), 'max-h-24')}</div>
-          <div class="mt-2 text-sm leading-relaxed text-light-muted dark:text-dark-muted break-words" aria-label="Verso">${renderCardContent(card.back)}${mediaHTML(cardMedia(card, 'back'), 'max-h-24')}</div>
-          <p class="mt-3 text-xs text-light-muted dark:text-dark-muted">${info.join(' · ')}</p>
-
-          <div class="mt-2 -ml-3 flex flex-wrap items-center">
-            <button type="button" data-card-action="priority" data-card-id="${id}" class="${act} text-amber-700 dark:text-amber-300" title="Une carte prioritaire est révisée avant les autres">
-              ${iconSwap(ICON_STAR, '', card.priority)}<span>${card.priority ? 'Retirer la priorité' : 'Prioriser'}</span>
-            </button>
-            <button type="button" data-card-action="freeze" data-card-id="${id}" class="${act} text-sky-700 dark:text-sky-300" title="Une carte gelée n’est plus proposée en révision">
-              ${iconSwap(ICON_SNOW, '<circle cx="12" cy="12" r="2.6" fill="currentColor"/>', card.frozen)}<span>${card.frozen ? 'Dégeler' : 'Geler'}</span>
-            </button>
-            <button type="button" data-card-action="edit" data-card-id="${id}" class="${act}">Éditer</button>
-            <button type="button" data-card-action="more" data-card-id="${id}" aria-expanded="${open ? 'true' : 'false'}" class="${act} text-light-muted dark:text-dark-muted">Plus d’actions</button>
+        <article class="relative rounded-3xl border border-light-border dark:border-dark-border bg-light-card dark:bg-dark-card p-5">
+          <div class="flex items-center justify-between gap-3 -mt-2 -mr-2">
+            <div class="flex items-center gap-2.5 text-sm font-medium ${status.cls}">
+              ${svgIcon(status.icon)}<span>${escapeHtml(status.text)}</span>
+              ${card.priority ? '<span class="text-amber-600 dark:text-amber-300">★ Prioritaire</span>' : ''}
+            </div>
+            <button type="button" data-card-action="more" data-card-id="${id}" aria-expanded="${open ? 'true' : 'false'}" aria-label="Actions sur la carte" class="w-10 h-10 rounded-full flex items-center justify-center hover:bg-light-subtle dark:hover:bg-dark-subtle">${svgIcon(ICON_DOTS)}</button>
           </div>
 
-          <div class="reveal ${open ? 'open' : ''}" data-reveal="${id}">
+          <div data-reveal="${id}" class="reveal ${open ? 'open' : ''} absolute right-3 top-14 w-60 z-10">
             <div>
-              <div class="-ml-3 flex flex-wrap items-center">
-                ${card.status !== 'new' ? `<button type="button" data-card-action="reset" data-card-id="${id}" class="${act} text-amber-700 dark:text-amber-300">Réinitialiser la progression</button>` : ''}
-                <button type="button" data-card-action="delete" data-card-id="${id}" class="${act} text-rose-600 dark:text-rose-400">Supprimer la carte</button>
+              <div class="p-2 rounded-2xl bg-light-card dark:bg-dark-subtle border border-light-border dark:border-dark-border shadow-2xl">
+                <button type="button" data-card-action="edit" data-card-id="${id}" class="${item}">Éditer</button>
+                <button type="button" data-card-action="priority" data-card-id="${id}" class="${item}">${card.priority ? 'Retirer la priorité' : 'Prioriser'}</button>
+                <button type="button" data-card-action="freeze" data-card-id="${id}" class="${item}">${card.frozen ? 'Dégeler' : 'Geler'}</button>
+                ${card.status !== 'new' ? `<button type="button" data-card-action="reset" data-card-id="${id}" class="${item}">Réinitialiser la progression</button>` : ''}
+                <button type="button" data-card-action="delete" data-card-id="${id}" class="${item} text-rose-600 dark:text-rose-400">Supprimer la carte</button>
               </div>
             </div>
           </div>
+
+          <div class="mt-3 text-base leading-relaxed break-words" aria-label="Recto">${renderCardContent(card.front)}${mediaHTML(cardMedia(card, 'front'), 'max-h-24')}</div>
+          <div class="mt-2 text-base leading-relaxed text-light-muted dark:text-dark-muted break-words" aria-label="Verso">${renderCardContent(card.back)}${mediaHTML(cardMedia(card, 'back'), 'max-h-24')}</div>
         </article>
       `;
     }

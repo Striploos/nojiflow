@@ -355,7 +355,6 @@
       updateDoc,
       arrayUnion,
     } from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js';
-    import { getFunctions, httpsCallable } from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-functions.js';
 
     /* =====================================================================
        1. CONSTANTES, CONFIGURATION FIREBASE ET ÉTAT GLOBAL
@@ -675,7 +674,12 @@
             x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height);
             x.drawImage(img, 0, 0, c.width, c.height);
             URL.revokeObjectURL(u);
-            let q = 0.85, u = c.toDataURL('image/jpeg', q); while (u.length > 700000 && q > 0.4) { q -= 0.15; u = c.toDataURL('image/jpeg', q); } res(u);
+            let q = 0.85, dataUrl = c.toDataURL('image/jpeg', q);
+            while (dataUrl.length > 700000 && q > 0.4) {
+              q -= 0.15;
+              dataUrl = c.toDataURL('image/jpeg', q);
+            }
+            res(dataUrl);
           };
           img.onerror = rej;
           img.src = u;
@@ -1063,13 +1067,32 @@
           const parts = [];
           for (const f of st.files) parts.push(await fileToPart(f));
           if (JSON.stringify(parts).length > AI_MAX_PAYLOAD) throw new Error('Fichiers trop volumineux (9 Mo maximum au total).');
-          const call = httpsCallable(getFunctions(cloud.app, 'europe-west1'), 'generateFlashcards', { timeout: 180000 });
-          const res = await call({ parts, count: +$('ai-count').value, hint: $('ai-hint').value.trim() });
-          st.cards = res.data.cards || [];
-          if (!st.cards.length) throw new Error('Aucune carte n’a pu être générée à partir de ces fichiers.');
-          renderResult(res.data.title);
+          const token = await cloud.user.getIdToken();
+          const resp = await fetch('https://nojiflow.jeremy-cardoso-78.workers.dev', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              parts,
+              count: +$('ai-count').value,
+              hint: $('ai-hint').value.trim(),
+            }),
+          });
+
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) {
+            throw new Error(data.error || `Erreur serveur (${resp.status}).`);
+          }
+
+          st.cards = data.cards || [];
+          if (!st.cards.length) {
+            throw new Error('Aucune carte n’a pu être générée à partir de ces fichiers.');
+          }
+          renderResult(data.title);
         } catch (err) {
-          const msg = { 'functions/not-found': 'La fonction cloud n’est pas encore déployée.', 'functions/unauthenticated': 'Reconnectez-vous puis réessayez.' }[err.code] || err.message || 'Échec de la génération.';
+          const msg = err.message || 'Échec de la génération.';
           $('ai-result').innerHTML = `<p class="text-sm text-rose-600 dark:text-rose-400">${escapeHtml(msg)}</p>`;
           go.disabled = false; go.textContent = 'Réessayer';
         }
@@ -3212,8 +3235,7 @@
               rows="4"
               placeholder="Exemple :
 Bonjour;Hello
-Merci;Thank you
-"Comment allez-vous ?";"How are you?""
+Merci;Thank you"
               class="w-full px-3.5 py-2.5 rounded-xl bg-light-bg dark:bg-dark-bg border border-light-border dark:border-dark-border text-xs sm:text-sm font-mono focus:outline-none focus:ring-2 focus:ring-light-accent/25 dark:focus:ring-dark-accent/50 resize-y"
             ></textarea>
           </div>

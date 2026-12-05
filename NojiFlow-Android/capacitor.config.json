@@ -1,0 +1,17 @@
+{
+  "appId": "com.nojiflow.app",
+  "appName": "NojiFlow",
+  "webDir": "www",
+  "android": {
+    "backgroundColor": "#FAF8F5",
+    "allowMixedContent": false
+  },
+  "plugins": {
+    "FirebaseAuthentication": {
+      "skipNativeAuth": true,
+      "providers": [
+        "google.com"
+      ]
+    }
+  }
+}

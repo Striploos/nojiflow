@@ -28,30 +28,28 @@ jobs:
           npm install --legacy-peer-deps
           npx cap add ios
           npx cap sync ios
-          cd ios/App && pod install --repo-update
 
-      - name: Compiler l'archive Xcode sans signature
+      - name: Compiler l'application iOS
         run: |
           cd ios/App
           xcodebuild -workspace App.xcworkspace \
             -scheme App \
             -configuration Release \
+            -sdk iphoneos \
             -destination 'generic/platform=iOS' \
-            -archivePath build/App.xcarchive \
-            archive \
-            CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="-" \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_IDENTITY="" \
-            DEVELOPMENT_TEAM=""
+            CODE_SIGNING_ALLOWED=NO
 
       - name: Générer le fichier .ipa
         run: |
           mkdir -p Payload
-          cp -r ios/App/build/App.xcarchive/Products/Applications/App.app Payload/NojiFlow.app
+          cp -r ios/App/build/Build/Products/Release-iphoneos/App.app Payload/NojiFlow.app
           zip -qr NojiFlow.ipa Payload
 
       - name: Publier l'artefact IPA
         uses: actions/upload-artifact@v5
         with:
-          name: NojiFlow-apk
+          name: NojiFlow-ipa
           path: NojiFlow.ipa

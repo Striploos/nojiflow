@@ -19,15 +19,16 @@ jobs:
         run: |
           mkdir -p www
           cp index.html www/index.html
-          [ -f manifest.webmanifest ] && cp manifest.webmanifest www/
-          [ -f sw.js ] && cp sw.js www/
-          [ -d icons ] && cp -r icons www/
+          if [ -f manifest.webmanifest ]; then cp manifest.webmanifest www/; fi
+          if [ -f sw.js ]; then cp sw.js www/; fi
+          if [ -d icons ]; then cp -r icons www/; fi
 
       - name: Installer les dépendances et créer le projet iOS
         run: |
           npm install --legacy-peer-deps
           npx cap add ios
           npx cap sync ios
+          cd ios/App && pod install --repo-update
 
       - name: Compiler l'archive Xcode sans signature
         run: |
@@ -35,12 +36,13 @@ jobs:
           xcodebuild -workspace App.xcworkspace \
             -scheme App \
             -configuration Release \
-            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
             -archivePath build/App.xcarchive \
             archive \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
+            CODE_SIGNING_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
 
       - name: Générer le fichier .ipa
         run: |
@@ -51,5 +53,5 @@ jobs:
       - name: Publier l'artefact IPA
         uses: actions/upload-artifact@v5
         with:
-          name: NojiFlow-ipa
+          name: NojiFlow-apk
           path: NojiFlow.ipa

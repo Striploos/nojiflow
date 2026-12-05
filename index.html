@@ -159,6 +159,10 @@
     .dark ::-webkit-scrollbar-thumb {
       background: rgba(139, 92, 246, 0.28);
     }
+    header, .top-bar, .navbar {
+      padding-top: calc(10px + env(safe-area-inset-top, 44px)) !important;
+      height: auto !important;
+    }
   </style>
 
   <!-- Initialisation immédiate du thème selon la préférence système (évite tout flash visuel) -->

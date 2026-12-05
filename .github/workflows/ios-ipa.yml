@@ -1,0 +1,55 @@
+name: Compiler l'IPA iOS
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v5
+
+      - name: Configurer Node.js 22
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Préparer le dossier web www
+        run: |
+          mkdir -p www
+          cp index.html www/index.html
+          [ -f manifest.webmanifest ] && cp manifest.webmanifest www/
+          [ -f sw.js ] && cp sw.js www/
+          [ -d icons ] && cp -r icons www/
+
+      - name: Installer les dépendances et créer le projet iOS
+        run: |
+          npm install --legacy-peer-deps
+          npx cap add ios
+          npx cap sync ios
+
+      - name: Compiler l'archive Xcode sans signature
+        run: |
+          cd ios/App
+          xcodebuild -workspace App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/App.xcarchive \
+            archive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Générer le fichier .ipa
+        run: |
+          mkdir -p Payload
+          cp -r ios/App/build/App.xcarchive/Products/Applications/App.app Payload/NojiFlow.app
+          zip -qr NojiFlow.ipa Payload
+
+      - name: Publier l'artefact IPA
+        uses: actions/upload-artifact@v5
+        with:
+          name: NojiFlow-ipa
+          path: NojiFlow.ipa

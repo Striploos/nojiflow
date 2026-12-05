@@ -29,6 +29,28 @@ jobs:
           npx cap add ios
           npx cap sync ios
 
+      - name: Configurer Firebase Google Sign-In iOS
+        env:
+          PLIST_CONTENT: ${{ secrets.GOOGLE_SERVICE_INFO_PLIST }}
+          REVERSED_ID: ${{ secrets.REVERSED_CLIENT_ID }}
+        run: |
+          if [ -n "$PLIST_CONTENT" ]; then
+            echo "$PLIST_CONTENT" > ios/App/App/GoogleService-Info.plist
+            /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" ios/App/App/Info.plist || true
+            /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" ios/App/App/Info.plist
+            /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" ios/App/App/Info.plist
+            /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string $REVERSED_ID" ios/App/App/Info.plist
+            ruby -e '
+              require "xcodeproj"
+              project = Xcodeproj::Project.open("ios/App/App.xcodeproj")
+              target = project.targets.first
+              group = project.main_group.find_subpath("App", true)
+              file_ref = group.new_reference("GoogleService-Info.plist")
+              target.resources_build_phase.add_file_reference(file_ref)
+              project.save
+            '
+          fi
+
       - name: Compiler l'application iOS
         run: |
           cd ios/App
@@ -44,8 +66,9 @@ jobs:
 
       - name: Générer le fichier .ipa
         run: |
+          APP_PATH=$(find ios/App/build -name "App.app" -type d | head -n 1)
           mkdir -p Payload
-          cp -r ios/App/build/Build/Products/Release-iphoneos/App.app Payload/NojiFlow.app
+          cp -R "$APP_PATH" Payload/NojiFlow.app
           zip -qr NojiFlow.ipa Payload
 
       - name: Publier l'artefact IPA

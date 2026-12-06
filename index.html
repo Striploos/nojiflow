@@ -2404,8 +2404,16 @@
           btn.disabled = true;
           try {
             snapshotDecksBeforeAccountSwitch();
-            const provider = new GoogleAuthProvider();
-            await signInWithPopup(cloud.auth, provider);
+            if (window.Capacitor && window.Capacitor.isNativePlatform()) {
+              const result = await window.Capacitor.Plugins.FirebaseAuthentication.signInWithGoogle();
+              const idToken = result?.credential?.idToken;
+              if (!idToken) throw new Error("Jeton d'identification Google manquant.");
+              const credential = GoogleAuthProvider.credential(idToken);
+              await signInWithCredential(cloud.auth, credential);
+            } else {
+              const provider = new GoogleAuthProvider();
+              await signInWithPopup(cloud.auth, provider);
+            }
             closeModal();
             showToast('Connecté avec Google !', 'success');
           } catch (err) {

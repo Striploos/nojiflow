@@ -49,6 +49,8 @@ jobs:
               target.resources_build_phase.add_file_reference(file_ref)
               project.save
             '
+            sed -i '' 's/import Capacitor/import Capacitor\nimport FirebaseCore/' ios/App/App/AppDelegate.swift
+            sed -i '' 's/return true/FirebaseApp.configure()\n        return true/' ios/App/App/AppDelegate.swift
           fi
 
       - name: Compiler l'application iOS

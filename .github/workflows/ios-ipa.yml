@@ -1,80 +1,42 @@
-name: Compiler l'IPA iOS
-
-on:
-  workflow_dispatch:
-
-jobs:
-  build-ios:
-    runs-on: macos-latest
-    steps:
-      - name: Récupérer le code
-        uses: actions/checkout@v5
-
-      - name: Configurer Node.js 22
-        uses: actions/setup-node@v5
-        with:
-          node-version: '22'
-
-      - name: Préparer le dossier web www
-        run: |
-          mkdir -p www
-          cp index.html www/index.html
-          if [ -f manifest.webmanifest ]; then cp manifest.webmanifest www/; fi
-          if [ -f sw.js ]; then cp sw.js www/; fi
-          if [ -d icons ]; then cp -r icons www/; fi
-
-      - name: Installer les dépendances et créer le projet iOS
-        run: |
-          npm install --legacy-peer-deps
-          npx cap add ios
-          npx cap sync ios
-
-      - name: Configurer Firebase Google Sign-In iOS
+- name: Configurer Firebase Google Sign-In iOS
         env:
           PLIST_CONTENT: ${{ secrets.GOOGLE_SERVICE_INFO_PLIST }}
           REVERSED_ID: ${{ secrets.REVERSED_CLIENT_ID }}
         run: |
           if [ -n "$PLIST_CONTENT" ]; then
-            echo "$PLIST_CONTENT" > ios/App/App/GoogleService-Info.plist
+            printf '%s\n' "$PLIST_CONTENT" > ios/App/App/GoogleService-Info.plist
             /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" ios/App/App/Info.plist || true
             /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" ios/App/App/Info.plist
             /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" ios/App/App/Info.plist
             /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string $REVERSED_ID" ios/App/App/Info.plist
-            ruby -e '
-              require "xcodeproj"
-              project = Xcodeproj::Project.open("ios/App/App.xcodeproj")
-              target = project.targets.first
-              group = project.main_group.find_subpath("App", true)
-              file_ref = group.new_reference("GoogleService-Info.plist")
-              target.resources_build_phase.add_file_reference(file_ref)
-              project.save
-            '
-            sed -i '' 's/import Capacitor/import Capacitor\n#if canImport(FirebaseCore)\nimport FirebaseCore\n#elseif canImport(Firebase)\nimport Firebase\n#endif/' ios/App/App/AppDelegate.swift
-            sed -i '' 's/return true/FirebaseApp.configure()\n        return true/' ios/App/App/AppDelegate.swift        return true/' ios/App/App/AppDelegate.swift
+
+            ruby << 'RUBY_EOF'
+            require "xcodeproj"
+            project = Xcodeproj::Project.open("ios/App/App.xcodeproj")
+            target = project.targets.first
+            group = project.main_group.find_subpath("App", true)
+            file_ref = group.new_reference("GoogleService-Info.plist")
+            target.resources_build_phase.add_file_reference(file_ref)
+            project.save
+          RUBY_EOF
+
+            python3 << 'PY_EOF'
+            path = "ios/App/App/AppDelegate.swift"
+            with open(path, "r") as f:
+                code = f.read()
+
+            import_block = (
+                "import Capacitor\n"
+                "#if canImport(FirebaseCore)\n"
+                "import FirebaseCore\n"
+                "#elseif canImport(Firebase)\n"
+                "import Firebase\n"
+                "#endif"
+            )
+            code = code.replace("import Capacitor", import_block, 1)
+            code = code.replace("return true", "FirebaseApp.configure()\n        return true", 1)
+
+            with open(path, "w") as f:
+                f.write(code)
+          PY_EOF
           fi
-
-      - name: Compiler l'application iOS
-        run: |
-          cd ios/App
-          xcodebuild -workspace App.xcworkspace \
-            -scheme App \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build \
-            CODE_SIGN_IDENTITY="-" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO
-
-      - name: Générer le fichier .ipa
-        run: |
-          APP_PATH=$(find ios/App/build -name "App.app" -type d | head -n 1)
-          mkdir -p Payload
-          cp -R "$APP_PATH" Payload/NojiFlow.app
-          zip -qr NojiFlow.ipa Payload
-
-      - name: Publier l'artefact IPA
-        uses: actions/upload-artifact@v5
-        with:
-          name: NojiFlow-ipa
-          path: NojiFlow.ipa

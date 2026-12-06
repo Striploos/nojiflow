@@ -2418,7 +2418,8 @@
             showToast('Connecté avec Google !', 'success');
           } catch (err) {
             console.error('Erreur Google Auth :', err);
-            showAuthFeedback(formatAuthErrorFr(err), true);
+            const detail = err?.message ? ` : ${err.message}` : '';
+            showAuthFeedback(formatAuthErrorFr(err) + detail, true);
             btn.disabled = false;
           }
         });

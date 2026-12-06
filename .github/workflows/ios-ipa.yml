@@ -27,6 +27,7 @@ jobs:
         run: |
           npm install --legacy-peer-deps
           npx cap add ios
+          python3 -c 'p = "ios/App/Podfile"; s = open(p).read(); s = s.replace("capacitor_pods\n", "capacitor_pods\n  pod '\''FirebaseCore'\''\n", 1); open(p, "w").write(s)'
           npx cap sync ios
 
       - name: Configurer Firebase Google Sign-In iOS
@@ -41,7 +42,7 @@ jobs:
             /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" ios/App/App/Info.plist
             /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string $REVERSED_ID" ios/App/App/Info.plist
             ruby -e 'require "xcodeproj"; p = Xcodeproj::Project.open("ios/App/App.xcodeproj"); t = p.targets.first; g = p.main_group.find_subpath("App", true); f = g.new_reference("GoogleService-Info.plist"); t.resources_build_phase.add_file_reference(f); p.save'
-            python3 -c 'p = "ios/App/App/AppDelegate.swift"; s = open(p).read(); s = s.replace("import Capacitor", "import Capacitor\n#if canImport(FirebaseCore)\nimport FirebaseCore\n#elseif canImport(Firebase)\nimport Firebase\n#endif", 1).replace("return true", "FirebaseApp.configure()\n        return true", 1); open(p, "w").write(s)'
+            python3 -c 'p = "ios/App/App/AppDelegate.swift"; s = open(p).read(); s = s.replace("import Capacitor", "import Capacitor\n#if canImport(FirebaseCore)\nimport FirebaseCore\n#endif", 1).replace("return true", "#if canImport(FirebaseCore)\n        FirebaseApp.configure()\n        #endif\n        return true", 1); open(p, "w").write(s)'
           fi
 
       - name: Compiler l'application iOS

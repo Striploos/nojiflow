@@ -2,13 +2,19 @@
   "appId": "com.nojiflow.app",
   "appName": "NojiFlow",
   "webDir": "www",
+  "packageClassList": [
+    "FirebaseAuthenticationPlugin"
+  ],
   "android": {
     "backgroundColor": "#FAF8F5",
     "allowMixedContent": false
   },
+  "ios": {
+    "contentInset": "never"
+  },
   "plugins": {
     "FirebaseAuthentication": {
-      "skipNativeAuth": true,
+      "skipNativeAuth": false,
       "providers": [
         "google.com"
       ]

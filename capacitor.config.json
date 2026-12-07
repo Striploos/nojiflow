@@ -3,7 +3,8 @@
   "appName": "NojiFlow",
   "webDir": "www",
   "packageClassList": [
-    "FirebaseAuthenticationPlugin"
+    "FirebaseAuthenticationPlugin",
+    "BrowserPlugin"
   ],
   "android": {
     "backgroundColor": "#FAF8F5",

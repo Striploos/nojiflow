@@ -7,10 +7,12 @@
     "@capacitor/android": "^7.0.0",
     "@capacitor/ios": "^7.0.0",
     "@capacitor/app": "^7.0.0",
+    "@capacitor/browser": "^7.0.0",
     "@capacitor-firebase/authentication": "^7.0.0",
     "firebase": "^11.6.1"
   },
   "devDependencies": {
-    "@capacitor/cli": "^7.0.0"
+    "@capacitor/cli": "^7.0.0",
+    "@capacitor/assets": "^3.0.5"
   }
 }

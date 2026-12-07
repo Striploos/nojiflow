@@ -19,6 +19,7 @@ jobs:
         run: |
           mkdir -p www
           cp index.html www/index.html
+          if [ -f assets/icon.png ]; then cp assets/icon.png www/icon.png; fi
           if [ -f manifest.webmanifest ]; then cp manifest.webmanifest www/; fi
           if [ -f sw.js ]; then cp sw.js www/; fi
           if [ -d icons ]; then cp -r icons www/; fi
@@ -27,6 +28,7 @@ jobs:
         run: |
           npm install --legacy-peer-deps
           npx cap add ios
+          if [ -f assets/icon.png ]; then npx capacitor-assets generate --ios; fi
           python3 -c 'p = "ios/App/Podfile"; s = open(p).read(); s = s.replace("capacitor_pods\n", "capacitor_pods\n  pod '\''FirebaseCore'\''\n", 1); open(p, "w").write(s)'
           npx cap sync ios
 
@@ -35,16 +37,20 @@ jobs:
           PLIST_CONTENT: ${{ secrets.GOOGLE_SERVICE_INFO_PLIST }}
           REVERSED_ID: ${{ secrets.REVERSED_CLIENT_ID }}
         run: |
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" ios/App/App/Info.plist || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" ios/App/App/Info.plist || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" ios/App/App/Info.plist || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string com.nojiflow.app" ios/App/App/Info.plist || /usr/libexec/PlistBuddy -c "Set :CFBundleURLTypes:0:CFBundleURLSchemes:0 com.nojiflow.app" ios/App/App/Info.plist
+
           if [ -n "$PLIST_CONTENT" ]; then
             printf '%s\n' "$PLIST_CONTENT" > ios/App/App/GoogleService-Info.plist
             CLIENT_ID=$(/usr/libexec/PlistBuddy -c "Print :CLIENT_ID" ios/App/App/GoogleService-Info.plist)
             /usr/libexec/PlistBuddy -c "Add :GIDClientID string $CLIENT_ID" ios/App/App/Info.plist || /usr/libexec/PlistBuddy -c "Set :GIDClientID $CLIENT_ID" ios/App/App/Info.plist
-            /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" ios/App/App/Info.plist || true
-            /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" ios/App/App/Info.plist
-            /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" ios/App/App/Info.plist
-            /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string $REVERSED_ID" ios/App/App/Info.plist
+            if [ -n "$REVERSED_ID" ]; then
+              /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:1 string $REVERSED_ID" ios/App/App/Info.plist || true
+            fi
             ruby -e 'require "xcodeproj"; p = Xcodeproj::Project.open("ios/App/App.xcodeproj"); t = p.targets.first; g = p.main_group.find_subpath("App", true); f = g.new_reference("GoogleService-Info.plist"); t.resources_build_phase.add_file_reference(f); p.save'
-            python3 -c 'p = "ios/App/App/AppDelegate.swift"; s = open(p).read(); s = s.replace("import Capacitor", "import Capacitor\n#if canImport(FirebaseCore)\nimport FirebaseCore\n#endif", 1).replace("return true", "#if canImport(FirebaseCore)\n        FirebaseApp.configure()\n        #endif\n        return true", 1); open(p, "w").write(s)'
+            python3 -c 'p = "ios/App/App/AppDelegate.swift"; s = open(p).read(); s = s.replace("import Capacitor", "import Capacitor\n#if canImport(FirebaseCore)\nimport FirebaseCore\n#endif", 1).replace("didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {", "didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {\n        #if canImport(FirebaseCore)\n        FirebaseApp.configure()\n        #endif", 1); open(p, "w").write(s)'
           fi
 
       - name: Compiler l'application iOS

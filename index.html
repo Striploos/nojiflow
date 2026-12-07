@@ -160,8 +160,16 @@
       background: rgba(139, 92, 246, 0.28);
     }
     header, .top-bar, .navbar {
-      padding-top: calc(10px + env(safe-area-inset-top, 44px)) !important;
+      padding-top: max(8px, env(safe-area-inset-top)) !important;
       height: auto !important;
+    }
+    #draw-overlay > div:first-child {
+      padding-top: max(12px, env(safe-area-inset-top)) !important;
+      padding-left: max(12px, env(safe-area-inset-left)) !important;
+      padding-right: max(12px, env(safe-area-inset-right)) !important;
+    }
+    #draw-overlay > div:last-child {
+      padding-bottom: max(12px, env(safe-area-inset-bottom)) !important;
     }
   </style>
 
@@ -356,6 +364,7 @@
       createUserWithEmailAndPassword,
       signInWithEmailAndPassword,
       signInWithPopup,
+      signInWithCredential,
       GoogleAuthProvider,
       sendPasswordResetEmail,
       signOut,
@@ -450,6 +459,36 @@
       return `${y}-${m}-${d}`;
     }
 
+    // Gestion complète du bouton Retour physique/gestuel Android
+    if (window.Capacitor && window.Capacitor.isNativePlatform()) {
+      window.Capacitor.Plugins.App?.addListener('backButton', () => {
+        const drawOverlay = document.getElementById('draw-overlay');
+        if (drawOverlay) {
+          document.getElementById('dw-cancel')?.click();
+          return;
+        }
+        const backdrop = document.getElementById('modal-backdrop');
+        if (backdrop && !backdrop.classList.contains('hidden')) {
+          closeModal();
+          return;
+        }
+        if (cloud.dropdownOpen) {
+          toggleAccountDropdown(false);
+          return;
+        }
+        if (appState.view === 'study') {
+          exitStudySession();
+          return;
+        }
+        if (appState.view === 'manage') {
+          appState.view = 'dashboard';
+          renderApp();
+          return;
+        }
+        window.Capacitor.Plugins.App.exitApp();
+      });
+    }
+    
     /** Retourne le timestamp du début de journée locale (00:00:00) */
     function getStartOfLocalDay(timestamp = Date.now()) {
       const d = new Date(timestamp);
@@ -2405,7 +2444,12 @@
           try {
             snapshotDecksBeforeAccountSwitch();
             if (window.Capacitor && window.Capacitor.isNativePlatform()) {
-              const result = await window.Capacitor.Plugins.FirebaseAuthentication.signInWithGoogle();
+              const plugin = window.Capacitor.Plugins?.FirebaseAuthentication;
+              if (!plugin) {
+                throw new Error('Plugin FirebaseAuthentication non chargé dans Capacitor.');
+              }
+              showAuthFeedback('Ouverture de la connexion Google...', false);
+              const result = await plugin.signInWithGoogle();
               const idToken = result?.credential?.idToken;
               if (!idToken) throw new Error("Jeton d'identification Google manquant.");
               const credential = GoogleAuthProvider.credential(idToken);
@@ -2420,6 +2464,7 @@
             console.error('Erreur Google Auth :', err);
             const detail = err?.message ? ` : ${err.message}` : '';
             showAuthFeedback(formatAuthErrorFr(err) + detail, true);
+          } finally {
             btn.disabled = false;
           }
         });

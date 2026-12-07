@@ -2446,9 +2446,9 @@
             if (window.Capacitor && window.Capacitor.isNativePlatform()) {
               const plugin = window.Capacitor.Plugins?.FirebaseAuthentication;
               if (!plugin) {
-                throw new Error('Plugin FirebaseAuthentication non chargé dans Capacitor.');
+                throw new Error("Plugin FirebaseAuthentication non chargé dans Capacitor.");
               }
-              showAuthFeedback('Ouverture de la connexion Google...', false);
+              showAuthFeedback("Ouverture de Google Sign-In...", false);
               const result = await plugin.signInWithGoogle();
               const idToken = result?.credential?.idToken;
               if (!idToken) throw new Error("Jeton d'identification Google manquant.");

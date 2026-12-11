@@ -1,10 +1,12 @@
 # NojiFlow pour Android
 
+> **Source unique.** L'app se modifie uniquement dans `index.html` à la racine du dépôt (avec `manifest.webmanifest`, `sw.js`, `icons/`, `assets/icon.png` et `capacitor.config.json`). Le dossier `www/`, `capacitor.config.json` et `assets/` de ce dossier sont des copies générées par `npm run sync-www` (lancé automatiquement par les autres commandes) et ne sont pas suivis par git : ne les modifiez pas.
+
 Trois façons de l'obtenir, de la plus simple à la plus complète. Les trois sont gratuites.
 
 ## Option A : installer depuis Chrome (la plus simple, 2 minutes)
 
-1. Mettez le contenu du dossier `www/` en ligne sur un hébergement HTTPS gratuit (Cloudflare Pages ou Firebase Hosting).
+1. Lancez `npm run sync-www`, puis mettez le contenu du dossier `www/` en ligne sur un hébergement HTTPS gratuit (Cloudflare Pages ou Firebase Hosting).
 2. Dans la console Firebase → Authentication → Paramètres → Domaines autorisés, ajoutez l'adresse du site.
 3. Sur le téléphone, ouvrez l'adresse dans Chrome → menu ⋮ → « Installer l'application ».
 
@@ -12,11 +14,9 @@ L'app s'installe avec son icône, s'ouvre en plein écran et fonctionne hors lig
 
 ## Option B : fichier APK compilé gratuitement dans le cloud (sans ordinateur Android)
 
-1. Créez un compte gratuit sur github.com, puis un nouveau dépôt (privé ou public).
-2. Envoyez-y tout le contenu de ce dossier, y compris `.github/` (bouton « Add file » → « Upload files »).
-3. Onglet **Actions** → « Compiler l'APK Android » → **Run workflow**. Comptez 5 à 10 minutes.
-4. Quand c'est terminé, ouvrez l'exécution et téléchargez l'artefact **NojiFlow-apk** (un zip contenant `app-debug.apk`).
-5. Copiez l'APK sur le téléphone et ouvrez-le. Android demande d'autoriser l'installation depuis cette source : acceptez.
+1. Dans le dépôt GitHub, onglet **Actions** → « Compiler l'APK Android » → **Run workflow**. Comptez 5 à 10 minutes.
+2. Quand c'est terminé, ouvrez l'exécution et téléchargez l'artefact **NojiFlow-apk** (un zip contenant `app-debug.apk`).
+3. Copiez l'APK sur le téléphone et ouvrez-le. Android demande d'autoriser l'installation depuis cette source : acceptez.
 
 ## Option C : compiler sur votre ordinateur (Windows, Mac ou Linux)
 

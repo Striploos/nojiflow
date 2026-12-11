@@ -16,13 +16,7 @@ jobs:
           node-version: '22'
 
       - name: Préparer le dossier web www
-        run: |
-          mkdir -p www
-          cp index.html www/index.html
-          if [ -f assets/icon.png ]; then cp assets/icon.png www/icon.png; fi
-          if [ -f manifest.webmanifest ]; then cp manifest.webmanifest www/; fi
-          if [ -f sw.js ]; then cp sw.js www/; fi
-          if [ -d icons ]; then cp -r icons www/; fi
+        run: node scripts/sync-web.mjs .
 
       - name: Installer les dépendances et créer le projet iOS
         run: |

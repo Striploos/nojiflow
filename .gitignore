@@ -1,0 +1,13 @@
+node_modules/
+# Copies générées par scripts/sync-web.mjs : ne pas modifier, ne pas committer
+www/
+NojiFlow-Android/www/
+NojiFlow-Android/capacitor.config.json
+NojiFlow-Android/assets/
+# Projets natifs générés par Capacitor
+android/
+ios/
+NojiFlow-Android/android/
+# Outils locaux (playwright-cli + Chromium)
+.claude/tools/
+.playwright-cli/

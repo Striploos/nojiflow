@@ -25,42 +25,8 @@ jobs:
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
-          ROOT_DIR=$(pwd)
-          PKG=$(find . -maxdepth 3 -name "package.json" ! -path "*/node_modules/*" | head -n 1)
-          if [ -z "$PKG" ]; then
-            echo "ERREUR : package.json introuvable."
-            exit 1
-          fi
-          DIR=$(dirname "$PKG")
-          cd "$DIR"
-
-          if [ ! -f capacitor.config.json ]; then
-            cat << 'EOF' > capacitor.config.json
-          {
-            "appId": "com.nojiflow.app",
-            "appName": "NojiFlow",
-            "webDir": "www",
-            "packageClassList": ["FirebaseAuthenticationPlugin"],
-            "android": { "backgroundColor": "#FAF8F5", "allowMixedContent": false },
-            "plugins": { "FirebaseAuthentication": { "skipNativeAuth": false, "providers": ["google.com"] } }
-          }
-          EOF
-          fi
-
-          mkdir -p www
-          if [ -f "index.html" ]; then
-            cp "index.html" www/index.html
-          elif [ -f "$ROOT_DIR/index.html" ]; then
-            cp "$ROOT_DIR/index.html" www/index.html
-          elif [ ! -f "www/index.html" ]; then
-            echo "ERREUR : index.html introuvable dans le dépôt."
-            exit 1
-          fi
-
-          for f in manifest.webmanifest sw.js; do
-            [ -f "$f" ] && cp "$f" www/ || { [ -f "$ROOT_DIR/$f" ] && cp "$ROOT_DIR/$f" www/; }
-          done
-          [ -d "icons" ] && cp -r icons www/ || { [ -d "$ROOT_DIR/icons" ] && cp -r "$ROOT_DIR/icons" www/; }
+          # Source unique : l'app web et la config Capacitor de la racine du dépôt
+          node scripts/sync-web.mjs .
 
           npm install --legacy-peer-deps
           npx cap add android
